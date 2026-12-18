@@ -1863,6 +1863,9 @@ Android builds must set `EXPO_PUBLIC_API_URL` to the deployed API origin; the em
 - SQL persistence uses the current SQLite-compatible schema with a versioned baseline migration; future schema changes still need explicit incremental migrations.
 - Offline synchronization currently replays idempotent operations only. Device registration, change-feed/acknowledgement/status APIs, and conflict resolution are not implemented.
 - Recurring occurrences still require manual confirmation. Automated reminders, card billing-cycle/minimum-due calculations, and statement-to-card reconciliation are not implemented.
+ - Recurring occurrences can now be explicitly confirmed and advanced from the Web/API.
+   Push/background automation, card minimum-due calculation and scanned-PDF OCR remain
+   external or release-hardening work.
 - Statement import supports CSV/XLS/XLSX and selectable-text PDF; scanned-PDF OCR and summary-only opening/closing balance reconciliation are not implemented.
 - Export currently provides transaction CSV only; full XLSX/PDF/JSON exports and a user data backup/restore workflow are not implemented.
 - Release checks still required: production database backup/restore, security and authorization review, performance/accessibility testing, full financial regression/UAT, and real-device Android notification testing.
@@ -3539,6 +3542,44 @@ After the core application is stable, consider:
 - Personalized savings recommendations.
 
 These are future capabilities, not prerequisites for the first working release.
+
+## 46.1 Axio-inspired gap assessment and prioritized roadmap
+
+Public Axio PFM material emphasizes spend tracking and categorization, spending limits
+with timely alerts, personalized financial tips, and detailed spend analytics. The
+repository already implements the accounting backbone, account balances, transaction
+history, category reports, budget limits, recurring rules, loan schedules, credit-card
+statements and Android notification candidates. The following areas remain missing or
+partial and should be developed in this order:
+
+1. [Implemented baseline] Unified upcoming-bill reminders for recurring payments, loan EMIs and
+   credit-card due dates. Reuse existing recurring-rule, installment and card metadata;
+   add reminder state for snooze, dismiss and paid/completed actions.
+2. [Implemented baseline] Smart categorization and merchant/payee learning. Start with deterministic
+   normalized-payee rules and confirmation, then add optional probabilistic suggestions.
+3. [Implemented baseline] Spending insights and overspend alerts. Existing budget and
+   category-report APIs with month-over-month, category trend and anomaly results.
+4. [Implemented baseline] Split expenses and shared household ledgers. Equal/custom shares,
+   participant balances and settlement state are implemented without changing the accounting
+   ledger for third-party balances.
+5. [Implemented baseline] Subscription detection and bill calendar aggregation. Repeated
+   monthly merchant charges are detected with average amount, last-paid date and next
+   expected date; a full bill calendar can reuse the reminder system.
+6. [Implemented baseline] Offline and multi-device synchronization. Idempotent replay,
+   device registration, operation status/acknowledgement, change-feed reads and key
+   conflict detection are implemented; full conflict merge policies remain a later phase.
+7. [Implemented baseline] Statement import and card reconciliation. CSV/XLS/XLSX/text-PDF
+   parsing, staged review, running-balance reconciliation and card statements are implemented.
+   Scanned-PDF OCR and minimum-due/billing-cycle automation remain release work.
+8. [Implemented baseline] Budget alerts and recurring confirmation. Budgets calculate
+   utilization and deterministic alert insights; recurring occurrences can be explicitly
+   confirmed and advance their next due date. Push/background scheduling remains external.
+9. [Implemented baseline] Transaction JSON/CSV export and JSON backup download. CSV/XLSX/PDF
+   formatting and encrypted restore workflows remain for final release hardening.
+
+The roadmap avoids duplicating the existing ledger, transaction, budget or card modules.
+Axio-inspired features must remain presentation and workflow layers over the authoritative
+backend accounting engine.
 
 ---
 

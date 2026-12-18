@@ -31,7 +31,7 @@ describe("API financial flow", () => {
   it("records the schema baseline migration only once", async () => {
     await applySchema(db);
     const result = await db.execute("SELECT version FROM schema_migrations");
-    expect(result.rows.map((row) => Number(row.version))).toEqual([1]);
+    expect(result.rows.map((row) => Number(row.version))).toEqual([1, 2, 3, 4, 5]);
   });
 
   it("updates budget spending and import history as expenses are posted", async () => {
@@ -84,6 +84,49 @@ describe("API financial flow", () => {
     });
     expect(categoryResponse.statusCode).toBe(201);
     const category = categoryResponse.json<{ id: string }>();
+    const learnRule = await app.inject({
+      method: "POST",
+      url: "/api/v1/categories/learn",
+      headers: authorization,
+      payload: {
+        merchant: "Fresh Mart",
+        categoryId: category.id,
+        matchType: "contains",
+      },
+    });
+    expect(learnRule.statusCode).toBe(201);
+    const suggestion = await app.inject({
+      method: "GET",
+      url: "/api/v1/categories/suggestions?transactionType=expense&description=Payment%20at%20Fresh%20Mart",
+      headers: authorization,
+    });
+    expect(suggestion.statusCode).toBe(200);
+    expect(suggestion.json<{ suggestion: { categoryId: string; categoryName: string; confidence: number } }>().suggestion)
+      .toMatchObject({ categoryId: category.id, categoryName: "Groceries", confidence: 100 });
+    const sharedExpense = await app.inject({
+      method:"POST",
+      url:"/api/v1/shared-expenses",
+      headers:authorization,
+      payload:{
+        title:"Dinner split",
+        amountMinor:3000,
+        currency:"INR",
+        expenseDate:today,
+        accountId:account.id,
+        categoryId:category.id,
+        participants:[{name:"You"},{name:"Alex"}],
+      },
+    });
+    expect(sharedExpense.statusCode).toBe(201);
+    const shared = sharedExpense.json<{id:string;participantShares:number[]}>()
+    expect(shared.participantShares).toEqual([1500,1500]);
+    const settle = await app.inject({
+      method:"POST",
+      url:`/api/v1/shared-expenses/${shared.id}/settle`,
+      headers:authorization,
+      payload:{participantName:"Alex",amountMinor:1500},
+    });
+    expect(settle.statusCode).toBe(200);
     const recurringResponse = await app.inject({
       method: "POST",
       url: "/api/v1/recurring-rules",
@@ -250,6 +293,25 @@ describe("API financial flow", () => {
       headers: authorization,
     });
     expect(invalidReportRange.statusCode).toBe(400);
+    const insights = await app.inject({
+      method: "GET",
+      url: `/api/v1/reports/insights?from=${today}&to=${today}`,
+      headers: authorization,
+    });
+    expect(insights.statusCode).toBe(200);
+    expect(insights.json<{ expenseMinor: number; expenseChangePercent: number; alerts: unknown[] }>())
+      .toMatchObject({
+        expenseMinor: expect.any(Number),
+        expenseChangePercent: expect.any(Number),
+        alerts: expect.any(Array),
+      });
+    const subscriptions = await app.inject({
+      method:"GET",
+      url:"/api/v1/reports/subscriptions",
+      headers:authorization,
+    });
+    expect(subscriptions.statusCode).toBe(200);
+    expect(subscriptions.json<{items:unknown[]}>()).toMatchObject({ items: expect.any(Array) });
 
     const budgetList = await app.inject({
       method: "GET",
@@ -433,6 +495,24 @@ describe("API financial flow", () => {
     });
     expect(exportResponse.headers["content-type"]).toContain("text/csv");
     expect(exportResponse.body).toContain(`"'=1+1"`);
+    const jsonExport=await app.inject({
+      method:"GET",
+      url:"/api/v1/exports/transactions.json",
+      headers:authorization,
+    });
+    expect(jsonExport.statusCode).toBe(200);
+    expect(jsonExport.headers["content-type"]).toContain("application/json");
+    expect(jsonExport.json<{items:unknown[]}>()).toMatchObject({items:expect.any(Array)});
+    const backup=await app.inject({
+      method:"GET",
+      url:"/api/v1/exports/backup.json",
+      headers:authorization,
+    });
+    expect(backup.statusCode).toBe(200);
+    expect(backup.json<{version:number;data:Record<string,unknown[]>}>()).toMatchObject({
+      version:1,
+      data:expect.any(Object),
+    });
 
     const reversal = await app.inject({
       method: "POST",
@@ -578,6 +658,7 @@ describe("API financial flow", () => {
         accountId: cardAccount.id,
         cardName: "Test card",
         creditLimitMinor: 100_000,
+        dueDay: Number(today.slice(-2)),
         linkedPaymentAccountId: account.id,
       },
     });
@@ -646,6 +727,65 @@ describe("API financial flow", () => {
     });
     expect(invalidCardStatement.statusCode).toBe(400);
 
+    const reminders = await app.inject({
+      method: "GET",
+      url: `/api/v1/reminders/upcoming?from=${today}&to=${today}`,
+      headers: authorization,
+    });
+    expect(reminders.statusCode).toBe(200);
+    const reminderItems = reminders.json<{ items: Array<{
+      key: string;
+      sourceType: string;
+      sourceId: string;
+      title: string;
+      dueDate: string;
+      amountMinor: number;
+      currency: string;
+    }> }>().items;
+    expect(reminderItems).toContainEqual(expect.objectContaining({
+      sourceType: "credit_card",
+      sourceId: card.id,
+      title: "Test card bill",
+      dueDate: today,
+      amountMinor: 15_000,
+      currency: "INR",
+    }));
+    const cardReminder = reminderItems.find((item) => item.sourceType === "credit_card");
+    expect(cardReminder).toBeDefined();
+    const snooze = await app.inject({
+      method: "POST",
+      url: `/api/v1/reminders/${encodeURIComponent(cardReminder!.key)}/state`,
+      headers: authorization,
+      payload: {
+        status: "snoozed",
+        snoozeUntil: today,
+        sourceType: "credit_card",
+        sourceId: card.id,
+        dueDate: today,
+      },
+    });
+    expect(snooze.statusCode).toBe(200);
+    expect(snooze.json<{ status: string }>()).toMatchObject({ status: "snoozed" });
+    const dismissed = await app.inject({
+      method: "POST",
+      url: `/api/v1/reminders/${encodeURIComponent(cardReminder!.key)}/state`,
+      headers: authorization,
+      payload: {
+        status: "dismissed",
+        sourceType: "credit_card",
+        sourceId: card.id,
+        dueDate: today,
+      },
+    });
+    expect(dismissed.statusCode).toBe(200);
+    const afterDismissal = await app.inject({
+      method: "GET",
+      url: `/api/v1/reminders/upcoming?from=${today}&to=${today}`,
+      headers: authorization,
+    });
+    expect(afterDismissal.json<{ items: Array<{ sourceId: string }> }>().items
+      .some((item) => item.sourceId === card.id)).toBe(false);
+
     const syncKey = `offline-${randomUUID()}`;
     const syncOperation = {
       deviceId: "test-device",
@@ -676,6 +816,27 @@ describe("API financial flow", () => {
     });
     expect(repeatedSync.statusCode).toBe(200);
     expect(repeatedSync.json<{ status: string }>().status).toBe("duplicate");
+    const registeredDevice = await app.inject({
+      method:"POST",
+      url:"/api/v1/sync/devices/register",
+      headers:authorization,
+      payload:{deviceId:"test-device",platform:"Android"},
+    });
+    expect(registeredDevice.statusCode).toBe(200);
+    expect(registeredDevice.json<{status:string}>()).toMatchObject({status:"registered"});
+    const operationStatus = await app.inject({
+      method:"GET",
+      url:`/api/v1/sync/operations/${syncKey}/status`,
+      headers:authorization,
+    });
+    expect(operationStatus.statusCode).toBe(200);
+    const changeFeed = await app.inject({
+      method:"GET",
+      url:"/api/v1/sync/changes",
+      headers:authorization,
+    });
+    expect(changeFeed.statusCode).toBe(200);
+    expect(changeFeed.json<{items:unknown[]}>()).toMatchObject({items:expect.any(Array)});
     const conflictingSync = await app.inject({
       method: "POST",
       url: "/api/v1/sync/operations",
@@ -742,5 +903,57 @@ describe("API financial flow", () => {
       args: [registration.json<{ user: { id: string } }>().user.id,`notification:${candidateId}`],
     });
     expect(Number(notificationTransactions.rows[0]?.count)).toBe(1);
+  });
+
+  it("confirms recurring occurrences idempotently and advances the next date", async () => {
+    const email=`recurring-${randomUUID()}@example.test`;
+    const registration=await app.inject({
+      method:"POST",
+      url:"/api/v1/auth/register",
+      payload:{email,displayName:"Recurring Test",password:"SafePassphrase123!"},
+    });
+    const {token}=registration.json<{token:string}>();
+    const authorization={authorization:`Bearer ${token}`};
+    const today=new Date().toISOString().slice(0,10);
+    const accountResponse=await app.inject({
+      method:"POST",
+      url:"/api/v1/accounts",
+      headers:authorization,
+      payload:{name:"Recurring bank",accountType:"bank",currency:"INR",openingBalanceMinor:100000},
+    });
+    const account=accountResponse.json<{id:string}>();
+    const ruleResponse=await app.inject({
+      method:"POST",
+      url:"/api/v1/recurring-rules",
+      headers:authorization,
+      payload:{
+        transactionType:"expense",
+        amountMinor:5000,
+        currency:"INR",
+        accountId:account.id,
+        frequency:"monthly",
+        intervalValue:1,
+        startDate:today,
+      },
+    });
+    const rule=ruleResponse.json<{id:string}>();
+    const first=await app.inject({
+      method:"POST",
+      url:`/api/v1/recurring-rules/${rule.id}/confirm`,
+      headers:authorization,
+    });
+    expect(first.statusCode).toBe(200);
+    const second=await app.inject({
+      method:"POST",
+      url:`/api/v1/recurring-rules/${rule.id}/confirm`,
+      headers:authorization,
+    });
+    expect(second.statusCode).toBe(200);
+    const balance=await app.inject({
+      method:"GET",
+      url:`/api/v1/accounts/${account.id}/balance`,
+      headers:authorization,
+    });
+    expect(balance.json<{balanceMinor:number}>().balanceMinor).toBe(90000);
   });
 });

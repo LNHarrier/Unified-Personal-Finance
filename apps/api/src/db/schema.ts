@@ -301,9 +301,79 @@ export const schemaStatements = [
     environment TEXT NOT NULL,
     version TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS payment_reminder_states (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    reminder_key TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    due_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    snooze_until TEXT,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, reminder_key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS merchant_category_rules (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    normalized_merchant TEXT NOT NULL,
+    category_id TEXT NOT NULL REFERENCES categories(id),
+    match_type TEXT NOT NULL DEFAULT 'contains',
+    confidence INTEGER NOT NULL DEFAULT 100,
+    source TEXT NOT NULL DEFAULT 'user',
+    usage_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, normalized_merchant)
+  )`,
+  `CREATE TABLE IF NOT EXISTS shared_expenses (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL,
+    amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+    currency TEXT NOT NULL,
+    expense_date TEXT NOT NULL,
+    account_id TEXT REFERENCES accounts(id),
+    category_id TEXT REFERENCES categories(id),
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS shared_expense_participants (
+    id TEXT PRIMARY KEY,
+    expense_id TEXT NOT NULL REFERENCES shared_expenses(id) ON DELETE CASCADE,
+    participant_name TEXT NOT NULL,
+    participant_user_id TEXT,
+    share_minor INTEGER NOT NULL CHECK(share_minor >= 0),
+    paid_minor INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    UNIQUE(expense_id, participant_name)
+  )`,
+  `CREATE TABLE IF NOT EXISTS sync_devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    device_id TEXT NOT NULL,
+    platform TEXT,
+    last_seen_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, device_id)
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_transactions_user_date ON transactions(user_id, transaction_at)`,
   `CREATE INDEX IF NOT EXISTS idx_journal_lines_entry ON journal_lines(journal_entry_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_reminder_states_user_status
+    ON payment_reminder_states(user_id,status,due_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_merchant_category_rules_user
+    ON merchant_category_rules(user_id,normalized_merchant)`,
+  `CREATE INDEX IF NOT EXISTS idx_shared_expenses_user
+    ON shared_expenses(user_id,status,expense_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_shared_expense_participants_expense
+    ON shared_expense_participants(expense_id,status)`,
+  `CREATE INDEX IF NOT EXISTS idx_sync_devices_user
+    ON sync_devices(user_id,device_id)`,
 ];
 
 export async function applySchema(client: Client): Promise<void> {
@@ -320,7 +390,7 @@ export async function applySchema(client: Client): Promise<void> {
       "SELECT MAX(version) AS version FROM schema_migrations",
     );
     const currentVersion = Number(result.rows[0]?.version ?? 0);
-    if (currentVersion > 1) {
+    if (currentVersion > 5) {
       throw new Error(`Database schema version ${currentVersion} is newer than this API supports.`);
     }
 
@@ -357,6 +427,120 @@ export async function applySchema(client: Client): Promise<void> {
       await transaction.execute({
         sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
         args: [1, new Date().toISOString()],
+      });
+    }
+    if (currentVersion < 2) {
+      await transaction.execute(
+        `CREATE TABLE IF NOT EXISTS payment_reminder_states (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id),
+          reminder_key TEXT NOT NULL,
+          source_type TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          due_date TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'scheduled',
+          snooze_until TEXT,
+          completed_at TEXT,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, reminder_key)
+        )`,
+      );
+      await transaction.execute(
+        `CREATE INDEX IF NOT EXISTS idx_payment_reminder_states_user_status
+         ON payment_reminder_states(user_id,status,due_date)`,
+      );
+      await transaction.execute({
+        sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        args: [2, new Date().toISOString()],
+      });
+    }
+    if (currentVersion < 3) {
+      await transaction.execute(
+        `CREATE TABLE IF NOT EXISTS merchant_category_rules (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id),
+          normalized_merchant TEXT NOT NULL,
+          category_id TEXT NOT NULL REFERENCES categories(id),
+          match_type TEXT NOT NULL DEFAULT 'contains',
+          confidence INTEGER NOT NULL DEFAULT 100,
+          source TEXT NOT NULL DEFAULT 'user',
+          usage_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, normalized_merchant)
+        )`,
+      );
+      await transaction.execute(
+        `CREATE INDEX IF NOT EXISTS idx_merchant_category_rules_user
+         ON merchant_category_rules(user_id,normalized_merchant)`,
+      );
+      await transaction.execute({
+        sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        args: [3, new Date().toISOString()],
+      });
+    }
+    if (currentVersion < 4) {
+      await transaction.execute(
+        `CREATE TABLE IF NOT EXISTS shared_expenses (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id),
+          title TEXT NOT NULL,
+          amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
+          currency TEXT NOT NULL,
+          expense_date TEXT NOT NULL,
+          account_id TEXT REFERENCES accounts(id),
+          category_id TEXT REFERENCES categories(id),
+          status TEXT NOT NULL DEFAULT 'open',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )`,
+      );
+      await transaction.execute(
+        `CREATE TABLE IF NOT EXISTS shared_expense_participants (
+          id TEXT PRIMARY KEY,
+          expense_id TEXT NOT NULL REFERENCES shared_expenses(id) ON DELETE CASCADE,
+          participant_name TEXT NOT NULL,
+          participant_user_id TEXT,
+          share_minor INTEGER NOT NULL CHECK(share_minor >= 0),
+          paid_minor INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'open',
+          created_at TEXT NOT NULL,
+          UNIQUE(expense_id, participant_name)
+        )`,
+      );
+      await transaction.execute(
+        `CREATE INDEX IF NOT EXISTS idx_shared_expenses_user
+         ON shared_expenses(user_id,status,expense_date)`,
+      );
+      await transaction.execute(
+        `CREATE INDEX IF NOT EXISTS idx_shared_expense_participants_expense
+         ON shared_expense_participants(expense_id,status)`,
+      );
+      await transaction.execute({
+        sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        args: [4, new Date().toISOString()],
+      });
+    }
+    if (currentVersion < 5) {
+      await transaction.execute(
+        `CREATE TABLE IF NOT EXISTS sync_devices (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id),
+          device_id TEXT NOT NULL,
+          platform TEXT,
+          last_seen_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, device_id)
+        )`,
+      );
+      await transaction.execute(
+        `CREATE INDEX IF NOT EXISTS idx_sync_devices_user
+         ON sync_devices(user_id,device_id)`,
+      );
+      await transaction.execute({
+        sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        args: [5, new Date().toISOString()],
       });
     }
     await transaction.commit();

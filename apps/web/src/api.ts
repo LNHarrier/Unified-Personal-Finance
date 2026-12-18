@@ -61,3 +61,7 @@ export async function downloadCsv(path: string, filename: string): Promise<void>
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
+
+export async function downloadJson(path: string, filename: string): Promise<void> {
+  await downloadCsv(path, filename);
+}

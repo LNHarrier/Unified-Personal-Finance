@@ -17,10 +17,14 @@ import {
 const API_URL = process.env.EXPO_PUBLIC_API_URL ?? "http://10.0.2.2:3001";
 type Account = { id: string; name: string; currency: string; account_type: string };
 type Transaction = { id: string; transaction_type: string; amount_minor: number; description?: string };
+type Category = { id: string; name: string; category_type: "income" | "expense" };
 
 export default function Transactions() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [categoryId, setCategoryId] = useState("");
+  const [suggestedCategory, setSuggestedCategory] = useState<{ categoryId: string; categoryName: string } | null>(null);
   const [offlineOperations, setOfflineOperations] = useState<OfflineOperation[]>([]);
   const [userId, setUserId] = useState("");
   const [kind, setKind] = useState<"expense" | "income" | "transfer">("expense");
@@ -65,15 +69,18 @@ export default function Transactions() {
         return;
       }
       const headers = { Authorization: `Bearer ${token}` };
-      const [transactionResponse, accountResponse] = await Promise.all([
+      const [transactionResponse, accountResponse, categoryResponse] = await Promise.all([
         fetch(`${API_URL}/api/v1/transactions`, { headers }),
         fetch(`${API_URL}/api/v1/accounts`, { headers }),
+        fetch(`${API_URL}/api/v1/categories`, { headers }),
       ]);
-      if (!transactionResponse.ok || !accountResponse.ok) throw new Error("Unable to load financial data.");
+      if (!transactionResponse.ok || !accountResponse.ok || !categoryResponse.ok) throw new Error("Unable to load financial data.");
       const transactionData = await transactionResponse.json();
       const accountData = await accountResponse.json();
+      const categoryData = await categoryResponse.json();
       setTransactions(transactionData.items);
       setAccounts(accountData.items);
+      setCategories(categoryData.items);
       if (activeUserId) {
         const cached = await getOfflineReferenceData(activeUserId);
         await saveOfflineReferenceData(activeUserId,accountData.items,cached.categories);
@@ -101,6 +108,30 @@ export default function Transactions() {
     };
   }, [refresh]);
 
+  useEffect(() => {
+    if (kind !== "expense" || description.trim().length < 3) {
+      setSuggestedCategory(null);
+      return;
+    }
+    let active = true;
+    const timeout = setTimeout(() => {
+      SecureStore.getItemAsync("upf_token").then(async (token) => {
+        if (!token) return;
+        const response = await fetch(
+          `${API_URL}/api/v1/categories/suggestions?transactionType=expense&description=${encodeURIComponent(description)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (!response.ok) return;
+        const data = await response.json() as { suggestion: { categoryId: string; categoryName: string } | null };
+        if (active) setSuggestedCategory(data.suggestion);
+      }).catch(() => undefined);
+    }, 250);
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+    };
+  }, [description, kind]);
+
   const save = async () => {
     setError("");
     setMessage("");
@@ -112,10 +143,17 @@ export default function Transactions() {
       if (!Number.isFinite(amountMinor) || amountMinor <= 0) throw new Error("Enter an amount greater than zero.");
       const key = Crypto.randomUUID();
       const currency = accounts.find((account) => account.id === accountId)?.currency ?? "INR";
+      if (kind === "expense" && categoryId && description.trim() && isOnline !== false) {
+        await fetch(`${API_URL}/api/v1/categories/learn`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ merchant: description, categoryId, matchType: "contains" }),
+        }).catch(() => undefined);
+      }
       const operationType = kind === "transfer" ? "transfer" : "transaction";
       const payload = kind === "transfer"
         ? { fromAccountId: accountId, toAccountId, amountMinor, currency, description, idempotencyKey: key }
-        : { transactionType: kind, accountId, amountMinor, currency, description, transactionAt: new Date().toISOString(), idempotencyKey: key };
+        : { transactionType: kind, accountId, amountMinor, currency, description, ...(categoryId ? { categoryId } : {}), transactionAt: new Date().toISOString(), idempotencyKey: key };
       await enqueueOfflineOperation(activeUserId, operationType, payload);
       setUserId(activeUserId);
       setAmount("");
@@ -159,6 +197,14 @@ export default function Transactions() {
         {kind === "transfer" && <>
           <Text style={styles.label}>To account</Text>
           <View style={styles.row}>{accounts.filter((account) => account.id !== accountId).map((account) => <Pressable key={account.id} onPress={() => setToAccountId(account.id)} style={[styles.chip,toAccountId===account.id&&styles.selected]}><Text style={toAccountId===account.id?styles.selectedText:styles.chipText}>{account.name}</Text></Pressable>)}</View>
+        </>}
+        {kind !== "transfer" && <>
+          <Text style={styles.label}>Category</Text>
+          <View style={styles.row}>
+            <Pressable onPress={() => setCategoryId("")} style={[styles.chip,!categoryId&&styles.selected]}><Text style={!categoryId?styles.selectedText:styles.chipText}>Uncategorized</Text></Pressable>
+            {categories.filter((category) => category.category_type === kind).map((category) => <Pressable key={category.id} onPress={() => setCategoryId(category.id)} style={[styles.chip,categoryId===category.id&&styles.selected]}><Text style={categoryId===category.id?styles.selectedText:styles.chipText}>{category.name}</Text></Pressable>)}
+          </View>
+          {suggestedCategory && !categoryId && <Pressable style={styles.suggestion} onPress={() => setCategoryId(suggestedCategory.categoryId)}><Text style={styles.suggestionText}>Smart suggestion: {suggestedCategory.categoryName}</Text></Pressable>}
         </>}
         <TextInput placeholder={`Amount (${selectedCurrency})`} value={amount} onChangeText={setAmount} keyboardType="decimal-pad" style={styles.input} />
         <TextInput placeholder="Description" value={description} onChangeText={setDescription} style={styles.input} />
@@ -211,4 +257,6 @@ const styles = StyleSheet.create({
   operation: { borderTopWidth: 1, borderTopColor: "#e5ebe7", paddingVertical: 9, flexDirection: "row", alignItems: "center", gap: 8 },
   operationText: { flex: 1 },
   detail: { color: "#718078", fontSize: 12, marginTop: 3 },
+  suggestion: { backgroundColor:"#edf7f1",borderRadius:9,padding:10 },
+  suggestionText: { color:"#287859",fontWeight:"700" },
 });

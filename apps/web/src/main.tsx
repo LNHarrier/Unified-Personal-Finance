@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, downloadCsv, getToken, setToken } from "./api.js";
+import { api, downloadCsv, downloadJson, getToken, setToken } from "./api.js";
 import "./styles.css";
 
 type Account = { id: string; name: string; account_type: string; currency: string; status: string };
@@ -18,6 +18,10 @@ type Installment = { id: string; loan_id: string; installment_number: number; du
 type Category = { id: string; name: string; category_type: "income" | "expense" };
 type CategorySpending = { category_id: string | null; category_name: string; currency: string; amount_minor: number; transaction_count: number };
 type CashFlowRow = { date: string; currency: string; income_minor: number; expense_minor: number; net_minor: number };
+type Reminder = { key: string; sourceType: "recurring" | "installment" | "credit_card"; sourceId: string; title: string; dueDate: string; amountMinor: number; currency: string; status: "scheduled" | "snoozed"; snoozeUntil: string | null };
+type Insights = { incomeMinor: number; expenseMinor: number; savingsMinor: number; savingsRate: number; expenseChangePercent: number; topCategory: { categoryName: string; amountMinor: number } | null; largestExpense: { description: string; amountMinor: number; currency: string } | null; alerts: Array<{ code: string; title: string; message: string }>; budgetAlerts: Array<{ name: string; spentMinor: number; limitMinor: number; utilizationPercent: number }> };
+type SharedExpense = { id: string; title: string; amount_minor: number; currency: string; expense_date: string; status: string; participants: Array<{ id: string; participant_name: string; share_minor: number; paid_minor: number; status: string }> };
+type Subscription = { name:string; categoryName:string; currency:string; averageAmountMinor:number; lastPaidDate:string; nextExpectedDate:string; paymentCount:number; cadenceDays:number };
 type ImportBatch = { id: string; file_name: string; status: string; total_rows: number; accepted_rows: number; duplicate_rows: number; rejected_rows: number; created_at: string; account_currency?: string };
 type ImportRow = { id: string; row_number: number; raw_description?: string; transaction_date?: string; debit_minor: number; credit_minor: number; balance_minor?: number | null; validation_status: string; duplicate_status: string; linked_transaction_id?: string };
 type ImportReconciliation = {
@@ -141,9 +145,13 @@ function App() {
   const [reportError, setReportError] = useState("");
   const [categorySpending, setCategorySpending] = useState<CategorySpending[]>([]);
   const [cashFlow, setCashFlow] = useState<CashFlowRow[]>([]);
+  const [reminders, setReminders] = useState<Reminder[]>([]);
+  const [insights, setInsights] = useState<Insights | null>(null);
+  const [sharedExpenses, setSharedExpenses] = useState<SharedExpense[]>([]);
+  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [editingBudget, setEditingBudget] = useState<Budget | null>(null);
-  const [modal, setModal] = useState<"account" | "transaction" | "transfer" | "budget" | "loan" | "card" | "recurring" | null>(null);
+  const [modal, setModal] = useState<"account" | "transaction" | "transfer" | "budget" | "loan" | "card" | "recurring" | "shared" | null>(null);
 
   const loadTransactions = async (filters: TransactionFilters = activeTransactionFilters) => {
     try {
@@ -156,7 +164,7 @@ function App() {
   };
 
   const refresh = async () => {
-    const [accountData, summaryData, budgetData, loanData, cardData, recurringData, installmentData, categoryData, importData] = await Promise.all([
+    const [accountData, summaryData, budgetData, loanData, cardData, recurringData, installmentData, categoryData, importData, reminderData, sharedExpenseData, subscriptionData] = await Promise.all([
       api<{ items: Account[] }>("/api/v1/accounts"),
       api<typeof summary>("/api/v1/reports/summary"),
       api<{ items: Budget[] }>("/api/v1/budgets"),
@@ -166,6 +174,9 @@ function App() {
       api<{ items: Installment[] }>("/api/v1/installments"),
       api<{ items: Category[] }>("/api/v1/categories"),
       api<{ items: ImportBatch[] }>("/api/v1/imports"),
+      api<{ items: Reminder[] }>("/api/v1/reminders/upcoming"),
+      api<{ items: SharedExpense[] }>("/api/v1/shared-expenses"),
+      api<{ items: Subscription[] }>("/api/v1/reports/subscriptions"),
     ]);
     setAccounts(accountData.items);
     setSummary(summaryData);
@@ -177,6 +188,9 @@ function App() {
     setInstallments(installmentData.items);
     setCategories(categoryData.items);
     setImports(importData.items);
+    setReminders(reminderData.items);
+    setSharedExpenses(sharedExpenseData.items);
+    setSubscriptions(subscriptionData.items);
     setCardError("");
     setImportAccountId((current) => current || accountData.items[0]?.id || "");
     setLoadError("");
@@ -198,11 +212,13 @@ function App() {
       api<typeof reportSummary>(`/api/v1/reports/summary${reportQuery}`),
       api<{ items: CategorySpending[] }>(`/api/v1/reports/categories${reportQuery}`),
       api<{ items: CashFlowRow[] }>(`/api/v1/reports/cash-flow${reportQuery}`),
+      api<Insights>(`/api/v1/reports/insights${reportQuery}`),
     ])
-      .then(([summaryData, categoryData, cashFlowData]) => {
+      .then(([summaryData, categoryData, cashFlowData, insightData]) => {
         setReportSummary(summaryData);
         setCategorySpending(categoryData.items);
         setCashFlow(cashFlowData.items);
+        setInsights(insightData);
         setReportError("");
       })
       .catch((cause) => setReportError(cause instanceof Error ? cause.message : "Could not load filtered report."));
@@ -312,12 +328,56 @@ function App() {
       setTransactionError(cause instanceof Error ? cause.message : "Could not reverse transaction.");
     }
   };
+  const setReminderState = async (reminder: Reminder, status: "dismissed" | "completed" | "snoozed", snoozeUntil?: string) => {
+    try {
+      await api(`/api/v1/reminders/${encodeURIComponent(reminder.key)}/state`, {
+        method: "POST",
+        body: JSON.stringify({
+          status,
+          snoozeUntil,
+          sourceType: reminder.sourceType,
+          sourceId: reminder.sourceId,
+          dueDate: reminder.dueDate,
+        }),
+      });
+      await refresh();
+    } catch (cause) {
+      setLoadError(cause instanceof Error ? cause.message : "Could not update reminder.");
+    }
+  };
+  const settleSharedParticipant = async (expense: SharedExpense, participantName: string, amountMinor: number) => {
+    try {
+      await api(`/api/v1/shared-expenses/${expense.id}/settle`, {
+        method:"POST",
+        body:JSON.stringify({ participantName, amountMinor }),
+      });
+      await refresh();
+    } catch (cause) {
+      setLoadError(cause instanceof Error ? cause.message : "Could not record settlement.");
+    }
+  };
   const exportTransactions = async () => {
     setExportError("");
     try {
       await downloadCsv(transactionQuery(activeTransactionFilters, "/exports/transactions.csv"), "transactions.csv");
     } catch (cause) {
       setExportError(cause instanceof Error ? cause.message : "Could not export transactions.");
+    }
+  };
+  const exportTransactionsJson = async () => {
+    setExportError("");
+    try {
+      await downloadJson("/api/v1/exports/transactions.json","transactions.json");
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : "Could not export JSON.");
+    }
+  };
+  const exportBackup = async () => {
+    setExportError("");
+    try {
+      await downloadJson("/api/v1/exports/backup.json","finova-backup.json");
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : "Could not export backup.");
     }
   };
   const archiveBudget = async (id: string) => {
@@ -336,6 +396,15 @@ function App() {
       await refresh();
     } catch (cause) {
       setLoadError(cause instanceof Error ? cause.message : "Could not archive recurring rule.");
+    }
+  };
+  const confirmRecurringRule = async (id: string) => {
+    if (!window.confirm("Post the next recurring occurrence to the ledger?")) return;
+    try {
+      await api(`/api/v1/recurring-rules/${id}/confirm`, { method:"POST", body:"{}" });
+      await refresh();
+    } catch (cause) {
+      setLoadError(cause instanceof Error ? cause.message : "Could not confirm recurring occurrence.");
     }
   };
   const generateLoanSchedule = async (loan: Loan) => {
@@ -375,7 +444,7 @@ function App() {
       setStatementLoadingId("");
     }
   };
-  const navigation = ["Dashboard", "Accounts", "Transactions", "Budgets", "Recurring", "Loans", "Cards", "Imports", "Reports"];
+  const navigation = ["Dashboard", "Accounts", "Transactions", "Budgets", "Recurring", "Reminders", "Shared", "Subscriptions", "Loans", "Cards", "Imports", "Reports"];
   const displayedSummary = page === "Reports" ? reportSummary : summary;
   const paymentLoan = paymentInstallment ? loans.find((loan) => loan.id === paymentInstallment.loan_id) : undefined;
   const paymentCurrency = accounts.find((account) => account.id === paymentLoan?.account_id)?.currency ?? "INR";
@@ -400,11 +469,16 @@ function App() {
         <header><div><p className="eyebrow">PERSONAL FINANCE</p><h1>{page}</h1></div>
           <div className="actions">
             {page === "Accounts" && <button className="primary" onClick={() => setModal("account")}>Add account</button>}
-            {page === "Transactions" && <button className="secondary" onClick={exportTransactions}>Export CSV</button>}
+            {page === "Transactions" && <>
+              <button className="secondary" onClick={exportTransactions}>Export CSV</button>
+              <button className="secondary" onClick={exportTransactionsJson}>Export JSON</button>
+              <button className="secondary" onClick={exportBackup}>Backup JSON</button>
+            </>}
             {["Dashboard", "Transactions"].includes(page) && <button className="primary" onClick={() => setModal("transaction")}>Add transaction</button>}
             {["Dashboard", "Transactions", "Accounts"].includes(page) && <button className="secondary" onClick={() => setModal("transfer")}>Transfer</button>}
             {page === "Budgets" && <button className="primary" onClick={() => setModal("budget")}>Add budget</button>}
             {page === "Recurring" && <button className="primary" onClick={() => setModal("recurring")}>Add recurring rule</button>}
+            {page === "Shared" && <button className="primary" onClick={() => setModal("shared")}>Add shared expense</button>}
             {page === "Loans" && <button className="primary" onClick={() => setModal("loan")}>Add loan</button>}
             {page === "Cards" && <button className="primary" onClick={() => setModal("card")}>Add card</button>}
             {page === "Imports" && <label className="file-button">{importing ? "Importing..." : "Import statement"}<input type="file" accept=".csv,.xls,.xlsx,.pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/pdf" disabled={importing} onChange={(event) => uploadStatement(event.target.files?.[0])} /></label>}
@@ -441,6 +515,25 @@ function App() {
               </article>
               <article className="card"><h3>Recent activity</h3>{transactions.slice(0, 5).map((item) => <div className="list-row" key={item.id}><span>{item.description ?? item.transaction_type}</span><b className={item.transaction_type === "income" ? "income" : ""}>{item.transaction_type === "expense" ? "-" : "+"}{money(item.amount_minor, item.currency)}</b></div>)}{transactions.length === 0 && <p className="muted">No transactions yet.</p>}</article>
             </section>
+            {page === "Reports" && insights && <section className="card insights-panel">
+              <h3>Financial insights</h3>
+              <div className="grid insight-grid">
+                <article><span>Savings rate</span><strong>{insights.savingsRate}%</strong></article>
+                <article><span>Expense change</span><strong>{insights.expenseChangePercent > 0 ? "+" : ""}{insights.expenseChangePercent}%</strong></article>
+                <article><span>Top category</span><strong>{insights.topCategory?.categoryName ?? "No expenses"}</strong></article>
+                <article><span>Largest expense</span><strong>{insights.largestExpense ? money(insights.largestExpense.amountMinor, insights.largestExpense.currency) : "None"}</strong></article>
+              </div>
+              {insights.alerts.map((alert) => <p className="insight-alert" key={alert.code}><b>{alert.title}</b><span>{alert.message}</span></p>)}
+              {insights.alerts.length === 0 && <p className="muted">No unusual spending or budget alerts for this period.</p>}
+            </section>}
+            {page === "Dashboard" && <section className="card upcoming-reminders">
+              <h3>Upcoming payments</h3>
+              {reminders.slice(0, 5).map((reminder) => <div className="list-row" key={reminder.key}>
+                <span>{reminder.title}<small className="muted">{reminder.dueDate}{reminder.status === "snoozed" ? " · snoozed" : ""}</small></span>
+                <b>{money(reminder.amountMinor, reminder.currency)}</b>
+              </div>)}
+              {reminders.length === 0 && <p className="muted">No upcoming bills or EMI reminders.</p>}
+            </section>}
             {page === "Reports" && <section className="card report-categories">
               <h3>Expenses by category</h3>
               {categorySpending.map((item) => {
@@ -510,7 +603,7 @@ function App() {
           {budgets.length === 0 && <article className="card"><p>No budgets yet.</p></article>}
         </section>}
         {page === "Recurring" && <section className="card">
-          <p className="muted">Rules are reminders only. Every occurrence requires manual confirmation; no ledger entry is posted automatically.</p>
+          <p className="muted">Recurring occurrences are posted only after confirmation. Confirming advances the next due date.</p>
           {recurringRules.length === 0 && <p>No recurring rules yet.</p>}
           {recurringRules.map((rule) => {
             const account = accounts.find((item) => item.id === rule.account_id);
@@ -518,9 +611,55 @@ function App() {
               <span>{rule.transaction_type} · {money(rule.amount_minor, rule.currency)}
                 <small className="muted">{rule.frequency} (every {rule.interval_value}) · next {rule.next_occurrence} · {account?.name ?? "Account"}</small>
               </span>
-              <button className="text" onClick={() => archiveRecurringRule(rule.id)}>Archive</button>
+              <div className="row-actions">
+                <button className="text" onClick={() => confirmRecurringRule(rule.id)}>Confirm occurrence</button>
+                <button className="text" onClick={() => archiveRecurringRule(rule.id)}>Archive</button>
+              </div>
             </div>;
           })}
+        </section>}
+        {page === "Reminders" && <section className="card reminders-page">
+          <h3>Upcoming bills and payments</h3>
+          <p className="muted">Reminders cover recurring rules, loan installments and credit-card bills for the next 90 days.</p>
+          {reminders.map((reminder) => {
+            const snoozeDate = new Date(`${reminder.dueDate}T00:00:00.000Z`);
+            snoozeDate.setUTCDate(snoozeDate.getUTCDate() + 7);
+            const snoozeUntil = snoozeDate.toISOString().slice(0, 10);
+            return <div className="list-row reminder-row" key={reminder.key}>
+              <span>{reminder.title}<small className="muted">{reminder.sourceType.replace("_", " ")} · due {reminder.dueDate}{reminder.status === "snoozed" ? ` · snoozed until ${reminder.snoozeUntil}` : ""}</small></span>
+              <b>{money(reminder.amountMinor, reminder.currency)}</b>
+              <div className="reminder-actions">
+                <button className="text" onClick={() => setReminderState(reminder, "snoozed", snoozeUntil)}>Snooze 7 days</button>
+                <button className="text" onClick={() => setReminderState(reminder, "completed")}>Mark paid</button>
+                <button className="text" onClick={() => setReminderState(reminder, "dismissed")}>Dismiss</button>
+              </div>
+            </div>;
+          })}
+          {reminders.length === 0 && <p className="muted">No upcoming reminders.</p>}
+        </section>}
+        {page === "Shared" && <section className="cards">
+          {sharedExpenses.map((expense) => <article className="card account-card" key={expense.id}>
+            <p>{expense.expense_date} · {expense.status}</p>
+            <h3>{expense.title}</h3>
+            <div className="budget-values"><span>Total</span><b>{money(expense.amount_minor,expense.currency)}</b></div>
+            {expense.participants.map((participant) => {
+              const remaining = participant.share_minor-participant.paid_minor;
+              return <div className="list-row" key={participant.id}>
+                <span>{participant.participant_name}<small className="muted">{money(participant.paid_minor,expense.currency)} paid · {participant.status}</small></span>
+                {participant.status !== "paid" && <button className="text" onClick={() => settleSharedParticipant(expense,participant.participant_name,remaining)}>Settle {money(remaining,expense.currency)}</button>}
+              </div>;
+            })}
+          </article>)}
+          {sharedExpenses.length === 0 && <article className="card"><p>No shared expenses yet.</p></article>}
+        </section>}
+        {page === "Subscriptions" && <section className="card">
+          <h3>Detected subscriptions</h3>
+          <p className="muted">Recurring expenses are detected from repeated merchant payments with a roughly monthly cadence.</p>
+          {subscriptions.map((subscription)=><div className="list-row" key={`${subscription.name}-${subscription.currency}`}>
+            <span>{subscription.name}<small className="muted">{subscription.categoryName} · every {subscription.cadenceDays} days · last paid {subscription.lastPaidDate}</small></span>
+            <span><b>{money(subscription.averageAmountMinor,subscription.currency)}</b><small className="muted">Next around {subscription.nextExpectedDate}</small></span>
+          </div>)}
+          {subscriptions.length===0 && <p className="muted">No repeated monthly subscriptions detected yet.</p>}
         </section>}
         {page === "Loans" && <>
           {loanError && <p className="error" role="alert">{loanError}</p>}
@@ -974,7 +1113,7 @@ function CreditCardActionModal({ card, mode, accounts, categories, onClose, onSa
 }
 
 function Modal({ mode, accounts, categories, onClose, onSaved }: {
-  mode: "account" | "transaction" | "transfer" | "budget" | "loan" | "card" | "recurring";
+  mode: "account" | "transaction" | "transfer" | "budget" | "loan" | "card" | "recurring" | "shared";
   accounts: Account[];
   categories: Category[];
   onClose: () => void;
@@ -1001,7 +1140,22 @@ function Modal({ mode, accounts, categories, onClose, onSaved }: {
   const [frequency, setFrequency] = useState("monthly");
   const [intervalValue, setIntervalValue] = useState("1");
   const [recurrenceEndDate, setRecurrenceEndDate] = useState("");
+  const [participantNames, setParticipantNames] = useState("You, Alex");
+  const [suggestedCategory, setSuggestedCategory] = useState<{ categoryId: string; categoryName: string; confidence: number } | null>(null);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (mode !== "transaction" || type !== "expense" || description.trim().length < 3) {
+      setSuggestedCategory(null);
+      return;
+    }
+    const timeout = window.setTimeout(() => {
+      api<{ suggestion: { categoryId: string; categoryName: string; confidence: number } | null }>(
+        `/api/v1/categories/suggestions?transactionType=${encodeURIComponent(type)}&description=${encodeURIComponent(description)}`,
+      ).then((data) => setSuggestedCategory(data.suggestion))
+        .catch(() => setSuggestedCategory(null));
+    }, 250);
+    return () => window.clearTimeout(timeout);
+  }, [mode, type, description]);
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError("");
@@ -1018,6 +1172,16 @@ function Modal({ mode, accounts, categories, onClose, onSaved }: {
           }),
         });
       } else if (mode === "transaction") {
+        if (categoryId && description.trim()) {
+          await api("/api/v1/categories/learn", {
+            method: "POST",
+            body: JSON.stringify({
+              merchant: description,
+              categoryId,
+              matchType: "contains",
+            }),
+          }).catch(() => undefined);
+        }
         await api("/api/v1/transactions", {
           method: "POST",
           body: JSON.stringify({
@@ -1029,6 +1193,21 @@ function Modal({ mode, accounts, categories, onClose, onSaved }: {
             description,
             transactionAt: new Date().toISOString(),
             idempotencyKey: crypto.randomUUID(),
+          }),
+        });
+      } else if (mode === "shared") {
+        const names = participantNames.split(",").map((name)=>name.trim()).filter(Boolean);
+        if (names.length < 2) throw new Error("Add at least two participants.");
+        await api("/api/v1/shared-expenses", {
+          method:"POST",
+          body:JSON.stringify({
+            title:name || description || "Shared expense",
+            amountMinor:Math.round(Number(amount)*100),
+            currency:"INR",
+            expenseDate:startDate,
+            accountId:accountId || undefined,
+            categoryId:categoryId || undefined,
+            participants:names.map((participantName)=>({name:participantName})),
           }),
         });
       } else if (mode === "recurring") {
@@ -1107,7 +1286,7 @@ function Modal({ mode, accounts, categories, onClose, onSaved }: {
   return (
     <div className="backdrop" role="dialog" aria-modal="true">
       <form className="card modal" onSubmit={submit}>
-        <h2>{mode === "account" ? "Add account" : mode === "transaction" ? "Add transaction" : mode === "transfer" ? "Transfer money" : mode === "recurring" ? "Add recurring rule" : `Add ${mode}`}</h2>
+        <h2>{mode === "account" ? "Add account" : mode === "transaction" ? "Add transaction" : mode === "transfer" ? "Transfer money" : mode === "shared" ? "Add shared expense" : mode === "recurring" ? "Add recurring rule" : `Add ${mode}`}</h2>
         {mode === "account" ? <>
           <label>Account name<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
           <label>Account type<select value={accountType} onChange={(e) => setAccountType(e.target.value)}><option value="bank">Bank</option><option value="cash">Cash</option><option value="credit_card">Credit card</option><option value="loan">Loan</option><option value="investment">Investment</option></select></label>
@@ -1118,6 +1297,17 @@ function Modal({ mode, accounts, categories, onClose, onSaved }: {
           <label>Category<select value={categoryId} onChange={(e) => setCategoryId(e.target.value)}><option value="">Uncategorized</option>{categories.filter((category) => category.category_type === type).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
           <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required /></label>
           <label>Description<input value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+          {suggestedCategory && !categoryId && <p className="suggestion">
+            Smart suggestion: {suggestedCategory.categoryName}
+            <button type="button" className="text" onClick={() => setCategoryId(suggestedCategory.categoryId)}>Use suggestion</button>
+          </p>}
+        </> : mode === "shared" ? <>
+          <label>Title<input value={name} onChange={(e)=>setName(e.target.value)} placeholder="Dinner, trip, groceries" required /></label>
+          <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e)=>setAmount(e.target.value)} required /></label>
+          <label>Date<input type="date" value={startDate} onChange={(e)=>setStartDate(e.target.value)} required /></label>
+          <label>Participants (comma separated)<input value={participantNames} onChange={(e)=>setParticipantNames(e.target.value)} required /></label>
+          <label>Category<select value={categoryId} onChange={(e)=>setCategoryId(e.target.value)}><option value="">Uncategorized</option>{categories.filter((category)=>category.category_type==="expense").map((category)=><option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
+          <label>Account (optional)<select value={accountId} onChange={(e)=>setAccountId(e.target.value)}><option value="">No account</option>{accounts.map((account)=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
         </> : mode === "recurring" ? <>
           <p className="muted">This creates a reminder rule only. Confirm each occurrence before it posts to your ledger.</p>
           <label>Transaction type<select value={type} onChange={(event) => setType(event.target.value)}><option value="expense">Expense</option><option value="income">Income</option></select></label>

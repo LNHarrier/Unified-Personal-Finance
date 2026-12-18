@@ -19,6 +19,61 @@ const defaultCategories = [
   ["Travel", "expense"], ["Subscriptions", "expense"], ["Other", "expense"],
 ] as const;
 
+function dateOnly(value: Date): string {
+  return value.toISOString().slice(0, 10);
+}
+
+function parseDateOnly(value: string): Date {
+  return new Date(`${value}T00:00:00.000Z`);
+}
+
+function advanceDate(value: Date, frequency: string, interval: number): Date {
+  const next = new Date(value);
+  if (frequency === "daily") {
+    next.setUTCDate(next.getUTCDate() + interval);
+  } else if (frequency === "weekly") {
+    next.setUTCDate(next.getUTCDate() + 7 * interval);
+  } else if (frequency === "monthly") {
+    const year = next.getUTCFullYear();
+    const month = next.getUTCMonth();
+    const day = next.getUTCDate();
+    const target = new Date(Date.UTC(year, month + interval, 1));
+    const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+    target.setUTCDate(Math.min(day, lastDay));
+    return target;
+  } else {
+    const year = next.getUTCFullYear();
+    const month = next.getUTCMonth();
+    const day = next.getUTCDate();
+    const target = new Date(Date.UTC(year + interval, month, 1));
+    const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+    target.setUTCDate(Math.min(day, lastDay));
+    return target;
+  }
+  return next;
+}
+
+function cardDueDate(dueDay: number, reference: Date): string {
+  const year = reference.getUTCFullYear();
+  const month = reference.getUTCMonth();
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const thisMonth = new Date(Date.UTC(year, month, Math.min(dueDay, lastDay)));
+  if (thisMonth >= reference) return dateOnly(thisMonth);
+  const nextMonth = new Date(Date.UTC(year, month + 1, 1));
+  const nextLastDay = new Date(Date.UTC(year, month + 2, 0)).getUTCDate();
+  nextMonth.setUTCDate(Math.min(dueDay, nextLastDay));
+  return dateOnly(nextMonth);
+}
+
+function normalizeMerchant(value: string): string {
+  return value.toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
 function parseImportDate(value: string): Date | null {
   const text = value.trim();
   const ymd = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
@@ -817,6 +872,207 @@ export function buildApp() {
     reply.code(201).send({ id, ...body, status: "active" });
   });
 
+  app.get("/api/v1/categories/suggestions", async (request) => {
+    const user = request.user!;
+    const query = z.object({
+      description: z.string().trim().min(1).max(500),
+      transactionType: z.enum(["income","expense"]).default("expense"),
+    }).parse(request.query);
+    const normalizedDescription = normalizeMerchant(query.description);
+    if (!normalizedDescription) return { suggestion: null };
+    const rules = await db.execute({
+      sql: `SELECT r.*,c.name AS category_name,c.category_type
+            FROM merchant_category_rules r
+            JOIN categories c ON c.id=r.category_id
+            WHERE r.user_id=? AND c.status='active' AND c.category_type=?
+            ORDER BY r.confidence DESC,r.usage_count DESC,r.updated_at DESC`,
+      args: [user.userId,query.transactionType],
+    });
+    for (const rule of rules.rows) {
+      const merchant = String(rule.normalized_merchant);
+      const matches = rule.match_type === "exact"
+        ? normalizedDescription === merchant
+        : normalizedDescription.includes(merchant);
+      if (matches) {
+        return {
+          suggestion: {
+            categoryId: String(rule.category_id),
+            categoryName: String(rule.category_name),
+            confidence: Number(rule.confidence),
+            source: String(rule.source),
+          },
+        };
+      }
+    }
+    return { suggestion: null };
+  });
+
+  app.post("/api/v1/categories/learn", async (request, reply) => {
+    const user = request.user!;
+    const body = z.object({
+      merchant: z.string().trim().min(1).max(120),
+      categoryId: z.uuid(),
+      matchType: z.enum(["exact","contains"]).default("contains"),
+    }).parse(request.body);
+    const merchant = normalizeMerchant(body.merchant);
+    if (!merchant) throw new AccountingValidationError("Merchant name is invalid.");
+    const category = await db.execute({
+      sql: `SELECT id,category_type FROM categories
+            WHERE id=? AND (user_id=? OR user_id IS NULL) AND status='active'`,
+      args: [body.categoryId,user.userId],
+    });
+    if (!category.rows.length) throw new AccountingValidationError("Category not found.");
+    const now = new Date().toISOString();
+    await db.execute({
+      sql: `INSERT INTO merchant_category_rules
+        (id,user_id,normalized_merchant,category_id,match_type,confidence,source,usage_count,created_at,updated_at)
+        VALUES (?,?,?,?,?,100,'user',1,?,?)
+        ON CONFLICT(user_id,normalized_merchant) DO UPDATE SET
+          category_id=excluded.category_id,match_type=excluded.match_type,
+          confidence=100,source='user',usage_count=merchant_category_rules.usage_count+1,updated_at=excluded.updated_at`,
+      args: [randomUUID(),user.userId,merchant,body.categoryId,body.matchType,now,now],
+    });
+    reply.code(201).send({
+      merchant,
+      categoryId: body.categoryId,
+      categoryType: String(category.rows[0].category_type),
+      matchType: body.matchType,
+    });
+  });
+
+  app.get("/api/v1/shared-expenses", async (request) => {
+    const user = request.user!;
+    const expenses = await db.execute({
+      sql: `SELECT * FROM shared_expenses WHERE user_id=? ORDER BY expense_date DESC,created_at DESC`,
+      args: [user.userId],
+    });
+    const items = [];
+    for (const expense of expenses.rows) {
+      const participants = await db.execute({
+        sql: `SELECT id,participant_name,share_minor,paid_minor,status
+              FROM shared_expense_participants WHERE expense_id=? ORDER BY created_at,participant_name`,
+        args: [String(expense.id)],
+      });
+      items.push({
+        ...expense,
+        amount_minor:Number(expense.amount_minor),
+        participants:participants.rows.map((participant)=>({
+          ...participant,
+          share_minor:Number(participant.share_minor),
+          paid_minor:Number(participant.paid_minor),
+        })),
+      });
+    }
+    return { items };
+  });
+
+  app.post("/api/v1/shared-expenses", async (request, reply) => {
+    const user = request.user!;
+    const body = z.object({
+      title:z.string().trim().min(1).max(200),
+      amountMinor:z.number().int().positive(),
+      currency:z.string().length(3).default("INR"),
+      expenseDate:z.iso.date(),
+      accountId:z.uuid().optional(),
+      categoryId:z.uuid().optional(),
+      participants:z.array(z.object({
+        name:z.string().trim().min(1).max(100),
+        shareMinor:z.number().int().nonnegative().optional(),
+      })).min(2).max(50),
+    }).parse(request.body);
+    if (body.accountId) {
+      const account = await db.execute({
+        sql:`SELECT id,currency FROM accounts WHERE id=? AND user_id=? AND status='active'`,
+        args:[body.accountId,user.userId],
+      });
+      if (!account.rows.length) throw new AccountingValidationError("Account not found.");
+      if (String(account.rows[0].currency).toUpperCase()!==body.currency.toUpperCase()) {
+        throw new AccountingValidationError("Shared-expense currency must match the account.");
+      }
+    }
+    if (body.categoryId) {
+      const category = await db.execute({
+        sql:`SELECT id FROM categories WHERE id=? AND (user_id=? OR user_id IS NULL) AND status='active' AND category_type='expense'`,
+        args:[body.categoryId,user.userId],
+      });
+      if (!category.rows.length) throw new AccountingValidationError("Expense category not found.");
+    }
+    const customShares = body.participants.filter((participant)=>participant.shareMinor !== undefined);
+    let shares: number[];
+    if (customShares.length && customShares.length !== body.participants.length) {
+      throw new AccountingValidationError("Provide a share for every participant or no participants.");
+    }
+    if (customShares.length) {
+      shares = body.participants.map((participant)=>Number(participant.shareMinor));
+      if (shares.reduce((total,share)=>total+share,0)!==body.amountMinor) {
+        throw new AccountingValidationError("Custom participant shares must equal the expense amount.");
+      }
+    } else {
+      const base = Math.floor(body.amountMinor/body.participants.length);
+      const remainder = body.amountMinor-base*body.participants.length;
+      shares = body.participants.map((_,index)=>base+(index<remainder?1:0));
+    }
+    const now = new Date().toISOString();
+    const expenseId = randomUUID();
+    await db.execute({
+      sql:`INSERT INTO shared_expenses
+        (id,user_id,title,amount_minor,currency,expense_date,account_id,category_id,status,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?, 'open',?,?)`,
+      args:[expenseId,user.userId,body.title,body.amountMinor,body.currency.toUpperCase(),
+        body.expenseDate,body.accountId??null,body.categoryId??null,now,now],
+    });
+    for (let index=0;index<body.participants.length;index++) {
+      await db.execute({
+        sql:`INSERT INTO shared_expense_participants
+          (id,expense_id,participant_name,share_minor,paid_minor,status,created_at)
+          VALUES (?,?,?,?,0,'open',?)`,
+        args:[randomUUID(),expenseId,body.participants[index].name,shares[index],now],
+      });
+    }
+    reply.code(201).send({ id:expenseId,status:"open",participantShares:shares });
+  });
+
+  app.post("/api/v1/shared-expenses/:id/settle", async (request) => {
+    const user=request.user!;
+    const params=z.object({id:z.uuid()}).parse(request.params);
+    const body=z.object({
+      participantName:z.string().trim().min(1).max(100),
+      amountMinor:z.number().int().positive(),
+    }).parse(request.body);
+    const expense=await db.execute({
+      sql:`SELECT id,amount_minor,status FROM shared_expenses WHERE id=? AND user_id=?`,
+      args:[params.id,user.userId],
+    });
+    if (!expense.rows.length) throw new AccountingValidationError("Shared expense not found.");
+    const participant=await db.execute({
+      sql:`SELECT id,share_minor,paid_minor,status FROM shared_expense_participants
+          WHERE expense_id=? AND participant_name=?`,
+      args:[params.id,body.participantName],
+    });
+    if (!participant.rows.length) throw new AccountingValidationError("Participant not found.");
+    const paidMinor=Number(participant.rows[0].paid_minor)+body.amountMinor;
+    if (paidMinor>Number(participant.rows[0].share_minor)) {
+      throw new AccountingValidationError("Settlement exceeds the participant's remaining share.");
+    }
+    const now=new Date().toISOString();
+    await db.execute({
+      sql:`UPDATE shared_expense_participants SET paid_minor=?,status=? WHERE id=?`,
+      args:[paidMinor,paidMinor===Number(participant.rows[0].share_minor)?"paid":"open",String(participant.rows[0].id)],
+    });
+    const remaining=await db.execute({
+      sql:`SELECT COUNT(*) AS open_count FROM shared_expense_participants
+          WHERE expense_id=? AND status!='paid'`,
+      args:[params.id],
+    });
+    if (Number(remaining.rows[0]?.open_count??0)===0) {
+      await db.execute({
+        sql:`UPDATE shared_expenses SET status='settled',updated_at=? WHERE id=? AND user_id=?`,
+        args:[now,params.id,user.userId],
+      });
+    }
+    return {expenseId:params.id,participantName:body.participantName,paidMinor,status:paidMinor===Number(participant.rows[0].share_minor)?"paid":"open"};
+  });
+
   app.get("/api/v1/budgets", async (request) => {
     const user = request.user!;
     const result = await db.execute({
@@ -1468,6 +1724,71 @@ export function buildApp() {
       .send(csv);
   });
 
+  app.get("/api/v1/exports/transactions.json", async (request, reply) => {
+    const user=request.user!;
+    const result=await db.execute({
+      sql:`SELECT t.*,a.name AS account_name,c.name AS category_name
+            FROM transactions t
+            JOIN accounts a ON a.id=t.account_id AND a.user_id=t.user_id
+            LEFT JOIN categories c ON c.id=t.category_id
+            WHERE t.user_id=? ORDER BY t.transaction_at DESC`,
+      args:[user.userId],
+    });
+    return reply
+      .header("Content-Type","application/json; charset=utf-8")
+      .header("Content-Disposition",'attachment; filename="transactions.json"')
+      .send({exportedAt:new Date().toISOString(),items:result.rows});
+  });
+
+  app.get("/api/v1/exports/backup.json", async (request, reply) => {
+    const user=request.user!;
+    const tableNames=[
+      "accounts","categories","payees","chart_of_accounts","transactions","opening_balances",
+      "budgets","budget_categories","loans","installments","credit_cards","recurring_rules",
+      "import_batches","import_rows","notification_events","sync_operations","merchant_category_rules",
+      "payment_reminder_states","shared_expenses","shared_expense_participants","audit_log",
+    ];
+    const backup:Record<string,unknown[]|string>={};
+    for (const tableName of tableNames) {
+      let rows;
+      if (tableName==="budget_categories") {
+        rows=await db.execute({
+          sql:`SELECT bc.* FROM budget_categories bc JOIN budgets b ON b.id=bc.budget_id WHERE b.user_id=?`,
+          args:[user.userId],
+        });
+      } else if (tableName==="shared_expense_participants") {
+        rows=await db.execute({
+          sql:`SELECT sep.* FROM shared_expense_participants sep
+              JOIN shared_expenses se ON se.id=sep.expense_id WHERE se.user_id=?`,
+          args:[user.userId],
+        });
+      } else if (tableName==="import_rows") {
+        rows=await db.execute({
+          sql:`SELECT ir.* FROM import_rows ir JOIN import_batches ib ON ib.id=ir.import_batch_id WHERE ib.user_id=?`,
+          args:[user.userId],
+        });
+      } else if (tableName==="chart_of_accounts") {
+        rows=await db.execute({sql:`SELECT * FROM chart_of_accounts WHERE user_id=?`,args:[user.userId]});
+      } else if (tableName==="audit_log") {
+        rows=await db.execute({sql:`SELECT * FROM audit_log WHERE user_id=?`,args:[user.userId]});
+      } else {
+        const directTables=["categories","payees"];
+        if (directTables.includes(tableName) && tableName==="categories") {
+          rows=await db.execute({sql:`SELECT * FROM categories WHERE user_id=? OR user_id IS NULL`,args:[user.userId]});
+        } else if (tableName==="payees") {
+          rows=await db.execute({sql:`SELECT * FROM payees WHERE user_id=?`,args:[user.userId]});
+        } else {
+          rows=await db.execute({sql:`SELECT * FROM ${tableName} WHERE user_id=?`,args:[user.userId]});
+        }
+      }
+      backup[tableName]=rows.rows;
+    }
+    return reply
+      .header("Content-Type","application/json; charset=utf-8")
+      .header("Content-Disposition",'attachment; filename="finova-backup.json"')
+      .send({version:1,exportedAt:new Date().toISOString(),data:backup});
+  });
+
   app.get("/api/v1/transactions/:id", async (request) => {
     const user = request.user!;
     const params = z.object({ id: z.uuid() }).parse(request.params);
@@ -1714,6 +2035,243 @@ export function buildApp() {
         net_minor: Number(row.income_minor) - Number(row.expense_minor),
       })),
     };
+  });
+
+  app.get("/api/v1/reports/insights", async (request) => {
+    const user = request.user!;
+    const query = z.object({ from: z.iso.date().optional(), to: z.iso.date().optional() }).parse(request.query);
+    if (query.from && query.to && query.from > query.to) {
+      throw new AccountingValidationError("Start date must not be after end date.");
+    }
+    const now = new Date();
+    const monthStart = `${now.toISOString().slice(0,7)}-01`;
+    const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).toISOString().slice(0,10);
+    const from = query.from ?? monthStart;
+    const to = query.to ?? monthEnd;
+    const start = parseDateOnly(from);
+    const end = parseDateOnly(to);
+    const periodDays = Math.max(1, Math.floor((end.getTime()-start.getTime())/86400000)+1);
+    const previousEnd = new Date(start.getTime()-86400000);
+    const previousStart = new Date(previousEnd.getTime()-(periodDays-1)*86400000);
+    const previousFrom = dateOnly(previousStart);
+    const previousTo = dateOnly(previousEnd);
+
+    const totals = async (rangeFrom: string, rangeTo: string) => {
+      const result = await db.execute({
+        sql: `SELECT
+                SUM(CASE WHEN transaction_type='income' THEN amount_minor ELSE 0 END) AS income_minor,
+                SUM(CASE WHEN transaction_type='expense' THEN amount_minor ELSE 0 END) AS expense_minor
+              FROM transactions
+              WHERE user_id=? AND status='posted' AND transaction_type IN ('income','expense')
+                AND substr(transaction_at,1,10)>=? AND substr(transaction_at,1,10)<=?`,
+        args: [user.userId,rangeFrom,rangeTo],
+      });
+      return {
+        incomeMinor: Number(result.rows[0]?.income_minor ?? 0),
+        expenseMinor: Number(result.rows[0]?.expense_minor ?? 0),
+      };
+    };
+    const current = await totals(from,to);
+    const previous = await totals(previousFrom,previousTo);
+    const savingsMinor = current.incomeMinor-current.expenseMinor;
+    const savingsRate = current.incomeMinor > 0
+      ? Math.round((savingsMinor/current.incomeMinor)*100)
+      : 0;
+    const expenseChangePercent = previous.expenseMinor > 0
+      ? Math.round(((current.expenseMinor-previous.expenseMinor)/previous.expenseMinor)*100)
+      : current.expenseMinor > 0 ? 100 : 0;
+
+    const categoryResult = await db.execute({
+      sql: `SELECT t.category_id,COALESCE(c.name,'Uncategorized') AS category_name,
+                   SUM(t.amount_minor) AS amount_minor
+            FROM transactions t
+            LEFT JOIN categories c ON c.id=t.category_id
+              AND (c.user_id=t.user_id OR c.user_id IS NULL)
+            WHERE t.user_id=? AND t.status='posted' AND t.transaction_type='expense'
+              AND substr(t.transaction_at,1,10)>=? AND substr(t.transaction_at,1,10)<=?
+            GROUP BY t.category_id,COALESCE(c.name,'Uncategorized')
+            ORDER BY amount_minor DESC`,
+      args: [user.userId,from,to],
+    });
+    const previousCategoryResult = await db.execute({
+      sql: `SELECT t.category_id,COALESCE(c.name,'Uncategorized') AS category_name,
+                   SUM(t.amount_minor) AS amount_minor
+            FROM transactions t
+            LEFT JOIN categories c ON c.id=t.category_id
+              AND (c.user_id=t.user_id OR c.user_id IS NULL)
+            WHERE t.user_id=? AND t.status='posted' AND t.transaction_type='expense'
+              AND substr(t.transaction_at,1,10)>=? AND substr(t.transaction_at,1,10)<=?
+            GROUP BY t.category_id,COALESCE(c.name,'Uncategorized')`,
+      args: [user.userId,previousFrom,previousTo],
+    });
+    const previousByCategory = new Map<string,number>();
+    for (const row of previousCategoryResult.rows) {
+      previousByCategory.set(String(row.category_name),Number(row.amount_minor));
+    }
+    const topCategoryRow = categoryResult.rows[0];
+    const overspendingCategories = categoryResult.rows.flatMap((row) => {
+      const amountMinor = Number(row.amount_minor);
+      const previousMinor = previousByCategory.get(String(row.category_name)) ?? 0;
+      const changePercent = previousMinor > 0
+        ? Math.round(((amountMinor-previousMinor)/previousMinor)*100)
+        : amountMinor >= 10000 ? 100 : 0;
+      return changePercent >= 15 && amountMinor >= 10000
+        ? [{
+            categoryName:String(row.category_name),
+            amountMinor,
+            previousMinor,
+            changePercent,
+          }]
+        : [];
+    });
+
+    const largest = await db.execute({
+      sql: `SELECT id,description,amount_minor,currency,transaction_at
+            FROM transactions
+            WHERE user_id=? AND status='posted' AND transaction_type='expense'
+              AND substr(transaction_at,1,10)>=? AND substr(transaction_at,1,10)<=?
+            ORDER BY amount_minor DESC,transaction_at DESC LIMIT 1`,
+      args: [user.userId,from,to],
+    });
+    const budgetAlerts: Array<{ budgetId:string; name:string; spentMinor:number; limitMinor:number; utilizationPercent:number }> = [];
+    const budgets = await db.execute({
+      sql: `SELECT id,name,total_limit_minor,currency,alert_threshold,start_date,end_date
+            FROM budgets WHERE user_id=? AND status='active'
+              AND start_date<=? AND end_date>=?`,
+      args: [user.userId,to,from],
+    });
+    for (const budget of budgets.rows) {
+      const spending = await db.execute({
+        sql: `SELECT COALESCE(SUM(amount_minor),0) AS spent_minor
+              FROM transactions
+              WHERE user_id=? AND status='posted' AND transaction_type='expense'
+                AND UPPER(currency)=UPPER(?)
+                AND substr(transaction_at,1,10)>=? AND substr(transaction_at,1,10)<=?`,
+        args: [user.userId,String(budget.currency),String(budget.start_date),String(budget.end_date)],
+      });
+      const spentMinor = Number(spending.rows[0]?.spent_minor ?? 0);
+      const limitMinor = Number(budget.total_limit_minor);
+      const utilizationPercent = limitMinor > 0 ? Math.round((spentMinor/limitMinor)*100) : 0;
+      if (limitMinor > 0 && utilizationPercent >= Number(budget.alert_threshold)) {
+        budgetAlerts.push({
+          budgetId:String(budget.id),
+          name:String(budget.name),
+          spentMinor,
+          limitMinor,
+          utilizationPercent,
+        });
+      }
+    }
+
+    const alerts: Array<{ code:string; title:string; message:string }> = [];
+    if (overspendingCategories.length) {
+      alerts.push({
+        code:"CATEGORY_SPEND_INCREASE",
+        title:"Spending category increased",
+        message:`${overspendingCategories[0].categoryName} is up ${overspendingCategories[0].changePercent}% compared with the previous period.`,
+      });
+    }
+    if (budgetAlerts.length) {
+      alerts.push({
+        code:"BUDGET_LIMIT_WARNING",
+        title:budgetAlerts.some((item)=>item.utilizationPercent>=100)?"Budget exceeded":"Budget nearing limit",
+        message:`${budgetAlerts[0].name} is at ${budgetAlerts[0].utilizationPercent}% of its limit.`,
+      });
+    }
+    if (expenseChangePercent >= 15) {
+      alerts.push({
+        code:"OVERALL_EXPENSE_INCREASE",
+        title:"Overall spending increased",
+        message:`Expenses are ${expenseChangePercent}% higher than the previous period.`,
+      });
+    }
+
+    return {
+      period:{ from,to,previousFrom,previousTo },
+      incomeMinor:current.incomeMinor,
+      expenseMinor:current.expenseMinor,
+      previousIncomeMinor:previous.incomeMinor,
+      previousExpenseMinor:previous.expenseMinor,
+      savingsMinor,
+      savingsRate,
+      expenseChangePercent,
+      topCategory:topCategoryRow ? {
+        categoryName:String(topCategoryRow.category_name),
+        amountMinor:Number(topCategoryRow.amount_minor),
+      } : null,
+      overspendingCategories,
+      largestExpense:largest.rows[0] ? {
+        transactionId:String(largest.rows[0].id),
+        description:largest.rows[0].description ? String(largest.rows[0].description) : "Expense",
+        amountMinor:Number(largest.rows[0].amount_minor),
+        currency:String(largest.rows[0].currency),
+        transactionAt:String(largest.rows[0].transaction_at),
+      } : null,
+      budgetAlerts,
+      alerts,
+    };
+  });
+
+  app.get("/api/v1/reports/subscriptions", async (request) => {
+    const user = request.user!;
+    const result = await db.execute({
+      sql:`SELECT t.description,t.amount_minor,t.currency,t.transaction_at,c.name AS category_name
+            FROM transactions t
+            LEFT JOIN categories c ON c.id=t.category_id
+            WHERE t.user_id=? AND t.status='posted' AND t.transaction_type='expense'
+              AND t.description IS NOT NULL
+            ORDER BY t.transaction_at DESC`,
+      args:[user.userId],
+    });
+    const groups = new Map<string,{name:string;currency:string;amountMinor:number;categoryName:string;dates:Date[]}>();
+    for (const row of result.rows) {
+      const name=normalizeMerchant(String(row.description));
+      if (!name) continue;
+      const firstWords=name.split(" ").slice(0,3).join(" ");
+      const key=`${String(row.currency)}:${firstWords}`;
+      const current=groups.get(key);
+      if (current) {
+        current.dates.push(parseDateOnly(String(row.transaction_at).slice(0,10)));
+      } else {
+        groups.set(key,{
+          name:firstWords,
+          currency:String(row.currency),
+          amountMinor:Number(row.amount_minor),
+          categoryName:row.category_name?String(row.category_name):"Uncategorized",
+          dates:[parseDateOnly(String(row.transaction_at).slice(0,10))],
+        });
+      }
+    }
+    const subscriptions=[];
+    for (const group of groups.values()) {
+      if (group.dates.length<2) continue;
+      const sorted=[...group.dates].sort((a,b)=>b.getTime()-a.getTime());
+      const intervals=[];
+      for (let index=1;index<sorted.length;index++) {
+        intervals.push(Math.round((sorted[index-1].getTime()-sorted[index].getTime())/86400000));
+      }
+      intervals.sort((a,b)=>a-b);
+      const median=intervals[Math.floor(intervals.length/2)]??0;
+      if (median<25||median>35) continue;
+      const amounts=[...result.rows.filter((row)=>normalizeMerchant(String(row.description)).split(" ").slice(0,3).join(" ")===group.name)
+        .map((row)=>Number(row.amount_minor))];
+      const average=amounts.length?Math.round(amounts.reduce((sum,amount)=>sum+amount,0)/amounts.length):group.amountMinor;
+      const lastPaid=sorted[0];
+      const next=new Date(lastPaid);
+      next.setUTCDate(next.getUTCDate()+median);
+      subscriptions.push({
+        name:group.name,
+        categoryName:group.categoryName,
+        currency:group.currency,
+        averageAmountMinor:average,
+        lastPaidDate:dateOnly(lastPaid),
+        nextExpectedDate:dateOnly(next),
+        paymentCount:group.dates.length,
+        cadenceDays:median,
+      });
+    }
+    subscriptions.sort((a,b)=>b.paymentCount-a.paymentCount||a.nextExpectedDate.localeCompare(b.nextExpectedDate));
+    return { items:subscriptions };
   });
 
   app.get("/api/v1/reports/net-worth", async (request) => {
@@ -2068,6 +2626,238 @@ export function buildApp() {
     });
     if (Number(result.rowsAffected) !== 1) throw new AccountingValidationError("Recurring rule not found.");
     return { status: "archived", id: params.id };
+  });
+
+  app.post("/api/v1/recurring-rules/:id/confirm", async (request) => {
+    const user=request.user!;
+    const params=z.object({id:z.uuid()}).parse(request.params);
+    const ruleResult=await db.execute({
+      sql:`SELECT * FROM recurring_rules WHERE id=? AND user_id=? AND status='active'`,
+      args:[params.id,user.userId],
+    });
+    if (!ruleResult.rows.length) throw new AccountingValidationError("Recurring rule not found.");
+    const rule=ruleResult.rows[0];
+    const occurrenceDate=String(rule.next_occurrence);
+    const key=`recurring:${params.id}:${occurrenceDate}`;
+    const transactionResponse=await app.inject({
+      method:"POST",
+      url:"/api/v1/transactions",
+      headers:{authorization:request.headers.authorization},
+      payload:{
+        transactionType:String(rule.transaction_type),
+        amountMinor:Number(rule.amount_minor),
+        currency:String(rule.currency),
+        accountId:String(rule.account_id),
+        ...(rule.category_id?{categoryId:String(rule.category_id)}:{}),
+        description:`Recurring ${String(rule.transaction_type)} occurrence`,
+        transactionAt:`${occurrenceDate}T12:00:00.000Z`,
+        idempotencyKey:key,
+      },
+    });
+    if (transactionResponse.statusCode>=300) {
+      throw new AccountingValidationError(transactionResponse.json<{message?:string}>().message??"Recurring occurrence could not be posted.");
+    }
+    const nextOccurrence=advanceDate(parseDateOnly(occurrenceDate),String(rule.frequency),Number(rule.interval_value));
+    if (rule.end_date && dateOnly(nextOccurrence)>String(rule.end_date)) {
+      await db.execute({
+        sql:`UPDATE recurring_rules SET status='archived',next_occurrence=?,updated_at=? WHERE id=? AND user_id=?`,
+        args:[dateOnly(nextOccurrence),new Date().toISOString(),params.id,user.userId],
+      });
+    } else {
+      await db.execute({
+        sql:`UPDATE recurring_rules SET next_occurrence=?,updated_at=? WHERE id=? AND user_id=?`,
+        args:[dateOnly(nextOccurrence),new Date().toISOString(),params.id,user.userId],
+      });
+    }
+    return {status:"confirmed",occurrenceDate,nextOccurrence:dateOnly(nextOccurrence),transaction:transactionResponse.json()};
+  });
+
+  app.get("/api/v1/reminders/upcoming", async (request) => {
+    const user = request.user!;
+    const query = z.object({
+      from: z.iso.date().default(() => dateOnly(new Date())),
+      to: z.iso.date().optional(),
+    }).refine((value) => !value.to || value.from <= value.to, "Reminder start date must not be after end date.")
+      .parse(request.query);
+    const from = query.from;
+    const to = query.to ?? dateOnly(new Date(parseDateOnly(from).getTime() + 90 * 24 * 60 * 60 * 1000));
+
+    type Reminder = {
+      key: string;
+      sourceType: "recurring" | "installment" | "credit_card";
+      sourceId: string;
+      title: string;
+      dueDate: string;
+      amountMinor: number;
+      currency: string;
+      status: "scheduled" | "snoozed";
+      snoozeUntil: string | null;
+    };
+    const reminders: Reminder[] = [];
+
+    const recurring = await db.execute({
+      sql: `SELECT rr.*,a.currency AS account_currency,c.name AS category_name
+            FROM recurring_rules rr
+            JOIN accounts a ON a.id=rr.account_id AND a.user_id=rr.user_id
+            LEFT JOIN categories c ON c.id=rr.category_id
+            WHERE rr.user_id=? AND rr.status='active'`,
+      args: [user.userId],
+    });
+    for (const rule of recurring.rows) {
+      const start = parseDateOnly(String(rule.next_occurrence));
+      const end = rule.end_date ? parseDateOnly(String(rule.end_date)) : parseDateOnly(to);
+      let occurrence = start;
+      for (let guard = 0; guard < 10000 && occurrence <= end && dateOnly(occurrence) <= to; guard++) {
+        const occurrenceDate = dateOnly(occurrence);
+        if (occurrenceDate >= from && occurrenceDate <= to) {
+          reminders.push({
+            key: `recurring:${String(rule.id)}:${occurrenceDate}`,
+            sourceType: "recurring",
+            sourceId: String(rule.id),
+            title: rule.category_name ? String(rule.category_name) : `${String(rule.transaction_type)} reminder`,
+            dueDate: occurrenceDate,
+            amountMinor: Number(rule.amount_minor),
+            currency: String(rule.currency),
+            status: "scheduled",
+            snoozeUntil: null,
+          });
+        }
+        occurrence = advanceDate(occurrence, String(rule.frequency), Number(rule.interval_value));
+      }
+    }
+
+    const installments = await db.execute({
+      sql: `SELECT i.*,l.lender_name,a.currency
+            FROM installments i
+            JOIN loans l ON l.id=i.loan_id AND l.user_id=i.user_id
+            JOIN accounts a ON a.id=l.account_id AND a.user_id=l.user_id
+            WHERE i.user_id=? AND i.status IN ('scheduled','partial','overdue')
+              AND i.due_date>=? AND i.due_date<=?
+            ORDER BY i.due_date`,
+      args: [user.userId,from,to],
+    });
+    for (const row of installments.rows) {
+      const dueDate = String(row.due_date);
+      reminders.push({
+        key: `installment:${String(row.id)}:${dueDate}`,
+        sourceType: "installment",
+        sourceId: String(row.id),
+        title: `${String(row.lender_name)} EMI`,
+        dueDate,
+        amountMinor: Number(row.scheduled_total_minor) - Number(row.paid_total_minor),
+        currency: String(row.currency),
+        status: "scheduled",
+        snoozeUntil: null,
+      });
+    }
+
+    const cards = await db.execute({
+      sql: `SELECT c.*,a.currency,
+                   COALESCE(SUM(CASE WHEN je.status='posted'
+                     THEN jl.credit_minor-jl.debit_minor ELSE 0 END),0) AS outstanding_minor
+            FROM credit_cards c
+            JOIN accounts a ON a.id=c.account_id AND a.user_id=c.user_id
+            JOIN chart_of_accounts coa ON coa.linked_financial_account_id=c.account_id AND coa.user_id=c.user_id
+            LEFT JOIN journal_lines jl ON jl.ledger_account_id=coa.id
+            LEFT JOIN journal_entries je ON je.id=jl.journal_entry_id
+            WHERE c.user_id=? AND c.status='active' AND c.due_day IS NOT NULL
+            GROUP BY c.id`,
+      args: [user.userId],
+    });
+    const fromDate = parseDateOnly(from);
+    for (const card of cards.rows) {
+      const outstandingMinor = Number(card.outstanding_minor);
+      if (outstandingMinor <= 0) continue;
+      let dueDate = cardDueDate(Number(card.due_day), fromDate);
+      for (let guard = 0; guard < 24 && dueDate <= to; guard++) {
+        if (dueDate >= from) {
+          reminders.push({
+            key: `credit_card:${String(card.id)}:${dueDate}`,
+            sourceType: "credit_card",
+            sourceId: String(card.id),
+            title: `${String(card.card_name)} bill`,
+            dueDate,
+            amountMinor: outstandingMinor,
+            currency: String(card.currency),
+            status: "scheduled",
+            snoozeUntil: null,
+          });
+        }
+        const next = parseDateOnly(dueDate);
+        const year = next.getUTCFullYear();
+        const month = next.getUTCMonth();
+        const following = new Date(Date.UTC(year, month + 1, 1));
+        const lastDay = new Date(Date.UTC(year, month + 2, 0)).getUTCDate();
+        following.setUTCDate(Math.min(Number(card.due_day), lastDay));
+        dueDate = dateOnly(following);
+      }
+    }
+
+    const keys = reminders.map((reminder) => reminder.key);
+    const states = new Map<string, { status: string; snooze_until: string | null }>();
+    if (keys.length) {
+      const placeholders = keys.map(() => "?").join(",");
+      const stateResult = await db.execute({
+        sql: `SELECT reminder_key,status,snooze_until FROM payment_reminder_states
+              WHERE user_id=? AND reminder_key IN (${placeholders})`,
+        args: [user.userId,...keys],
+      });
+      for (const state of stateResult.rows) {
+        states.set(String(state.reminder_key), {
+          status: String(state.status),
+          snooze_until: state.snooze_until ? String(state.snooze_until) : null,
+        });
+      }
+    }
+    const items = reminders.flatMap((reminder) => {
+      const state = states.get(reminder.key);
+      if (!state || state.status === "scheduled") return [reminder];
+      if (state.status === "dismissed" || state.status === "completed") return [];
+      if (state.status === "snoozed" && state.snooze_until) {
+        if (state.snooze_until < from || state.snooze_until > to) return [];
+        return [{
+          ...reminder,
+          dueDate: state.snooze_until,
+          status: "snoozed" as const,
+          snoozeUntil: state.snooze_until,
+        }];
+      }
+      return [reminder];
+    }).sort((a,b) => a.dueDate.localeCompare(b.dueDate));
+
+    return { from, to, items };
+  });
+
+  app.post("/api/v1/reminders/:key/state", async (request) => {
+    const user = request.user!;
+    const params = z.object({ key: z.string().trim().min(1).max(256) }).parse(request.params);
+    const body = z.object({
+      status: z.enum(["scheduled","snoozed","dismissed","completed"]),
+      snoozeUntil: z.iso.date().optional(),
+      sourceType: z.enum(["recurring","installment","credit_card"]),
+      sourceId: z.string().trim().min(1).max(128),
+      dueDate: z.iso.date(),
+    }).refine((value) => value.status !== "snoozed" || Boolean(value.snoozeUntil),
+      "Snooze date is required.")
+      .parse(request.body);
+    const now = new Date().toISOString();
+    await db.execute({
+      sql: `INSERT INTO payment_reminder_states
+        (id,user_id,reminder_key,source_type,source_id,due_date,status,snooze_until,completed_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(user_id,reminder_key) DO UPDATE SET
+          source_type=excluded.source_type,source_id=excluded.source_id,due_date=excluded.due_date,
+          status=excluded.status,snooze_until=excluded.snooze_until,
+          completed_at=excluded.completed_at,updated_at=excluded.updated_at`,
+      args: [randomUUID(),user.userId,params.key,body.sourceType,body.sourceId,body.dueDate,
+        body.status,body.status === "snoozed" ? body.snoozeUntil ?? null : null,
+        body.status === "completed" ? now : null,now],
+    });
+    return {
+      key: params.key,
+      status: body.status,
+      snoozeUntil: body.status === "snoozed" ? body.snoozeUntil ?? null : null,
+    };
   });
 
   app.post("/api/v1/imports", async (request, reply) => {
@@ -2469,6 +3259,84 @@ export function buildApp() {
       args: [user.userId],
     });
     return { deleted: Number(result.rowsAffected) };
+  });
+
+  app.post("/api/v1/sync/devices/register", async (request) => {
+    const user=request.user!;
+    const body=z.object({
+      deviceId:z.string().trim().min(1).max(128),
+      platform:z.string().trim().max(50).optional(),
+    }).parse(request.body);
+    const now=new Date().toISOString();
+    await db.execute({
+      sql:`INSERT INTO sync_devices
+        (id,user_id,device_id,platform,last_seen_at,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(user_id,device_id) DO UPDATE SET
+          platform=COALESCE(excluded.platform,sync_devices.platform),
+          last_seen_at=excluded.last_seen_at,updated_at=excluded.updated_at`,
+      args:[randomUUID(),user.userId,body.deviceId,body.platform??null,now,now,now],
+    });
+    return {deviceId:body.deviceId,platform:body.platform??null,status:"registered"};
+  });
+
+  app.get("/api/v1/sync/devices", async (request) => {
+    const user=request.user!;
+    const result=await db.execute({
+      sql:`SELECT device_id,platform,last_seen_at,created_at,updated_at
+            FROM sync_devices WHERE user_id=? ORDER BY last_seen_at DESC`,
+      args:[user.userId],
+    });
+    return {items:result.rows};
+  });
+
+  app.get("/api/v1/sync/changes", async (request) => {
+    const user=request.user!;
+    const query=z.object({since:z.iso.datetime().optional()}).parse(request.query);
+    const since=query.since??"1970-01-01T00:00:00.000Z";
+    const transactions=await db.execute({
+      sql:`SELECT id,updated_at AS changed_at,'transaction' AS entity_type,status
+            FROM transactions WHERE user_id=? AND updated_at>? ORDER BY updated_at DESC LIMIT 500`,
+      args:[user.userId,since],
+    });
+    const audit=await db.execute({
+      sql:`SELECT id,created_at AS changed_at,entity_type,action
+            FROM audit_log WHERE user_id=? AND created_at>? ORDER BY created_at DESC LIMIT 500`,
+      args:[user.userId,since],
+    });
+    const items: Array<Record<string, unknown>>=[
+      ...transactions.rows.map((row)=>({...row,changeType:String(row.status)==="reversed"?"deleted":"updated"})),
+      ...audit.rows.map((row)=>({...row,changeType:String(row.action)==="metadata_updated"?"updated":String(row.action)})),
+    ].sort((a,b)=>{
+      const left=a as {changed_at?:unknown};
+      const right=b as {changed_at?:unknown};
+      return String(right.changed_at??"").localeCompare(String(left.changed_at??""));
+    }).slice(0,500);
+    return {since,items};
+  });
+
+  app.get("/api/v1/sync/operations/:key/status", async (request) => {
+    const user=request.user!;
+    const params=z.object({key:z.string().trim().min(1).max(128)}).parse(request.params);
+    const result=await db.execute({
+      sql:`SELECT id,idempotency_key,operation_type,status,response_reference,created_at,completed_at
+            FROM sync_operations WHERE user_id=? AND idempotency_key=?`,
+      args:[user.userId,params.key],
+    });
+    if (!result.rows.length) throw new AccountingValidationError("Sync operation not found.");
+    return result.rows[0];
+  });
+
+  app.post("/api/v1/sync/operations/:key/ack", async (request) => {
+    const user=request.user!;
+    const params=z.object({key:z.string().trim().min(1).max(128)}).parse(request.params);
+    const result=await db.execute({
+      sql:`UPDATE sync_operations SET status='completed',completed_at=COALESCE(completed_at,?)
+            WHERE user_id=? AND idempotency_key=?`,
+      args:[new Date().toISOString(),user.userId,params.key],
+    });
+    if (Number(result.rowsAffected)!==1) throw new AccountingValidationError("Sync operation not found.");
+    return {idempotencyKey:params.key,status:"completed"};
   });
 
   app.post("/api/v1/sync/operations", async (request, reply) => {

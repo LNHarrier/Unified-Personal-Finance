@@ -179,6 +179,11 @@ async function flushOfflineOperations(token: string, userId: string) {
     userId,
   );
   const deviceId = await getDeviceId();
+  await fetch(`${API_URL}/api/v1/sync/devices/register`, {
+    method:"POST",
+    headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
+    body:JSON.stringify({deviceId,platform:"Android"}),
+  }).catch(()=>undefined);
   for (const operation of operations) {
     try {
       const response = await fetch(`${API_URL}/api/v1/sync/operations`, {
@@ -192,6 +197,11 @@ async function flushOfflineOperations(token: string, userId: string) {
         }),
       });
       if (response.ok) {
+        await fetch(`${API_URL}/api/v1/sync/operations/${encodeURIComponent(operation.id)}/ack`, {
+          method:"POST",
+          headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
+          body:"{}",
+        }).catch(()=>undefined);
         const payload = JSON.parse(operation.payload) as { candidateId?: string };
         if (operation.operation_type === "notification_confirmation" && payload.candidateId) {
           await notificationCapture?.removeCandidate(payload.candidateId);
