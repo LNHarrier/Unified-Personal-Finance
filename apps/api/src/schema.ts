@@ -166,4 +166,8 @@ export async function migrate(database: typeof db = db) {
   if (!existingAccountColumns.has("ownership_confirmed_at")) {
     await database.execute("ALTER TABLE accounts ADD COLUMN ownership_confirmed_at TEXT");
   }
+  if (!existingAccountColumns.has("idempotency_key")) {
+    await database.execute("ALTER TABLE accounts ADD COLUMN idempotency_key TEXT");
+  }
+  await database.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_user_idempotency_key ON accounts(user_id,idempotency_key)");
 }

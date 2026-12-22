@@ -87,11 +87,21 @@ describe("schema migrations",()=>{
       const user=await legacyDb.execute("SELECT email,phone_number,phone_verified_at,password_hash FROM users WHERE id='legacy-no-phone'");
       const sessions=await legacyDb.execute("SELECT user_id FROM sessions WHERE id='legacy-session'");
       const accounts=await legacyDb.execute("SELECT user_id FROM accounts WHERE id='legacy-account'");
+      const accountColumns=await legacyDb.execute("PRAGMA table_info(accounts)");
       const foreignKeyErrors=await legacyDb.execute("PRAGMA foreign_key_check");
       expect(user.rows[0]).toMatchObject({email:"legacy-no-phone@example.com",phone_number:null,phone_verified_at:null,password_hash:"hash"});
       expect(sessions.rows[0]?.user_id).toBe("legacy-no-phone");
       expect(accounts.rows[0]?.user_id).toBe("legacy-no-phone");
+      expect(accountColumns.rows.some(column=>column.name==="idempotency_key")).toBe(true);
       expect(foreignKeyErrors.rows).toHaveLength(0);
+      await legacyDb.execute({
+        sql:"INSERT INTO accounts (id,user_id,name,account_type,currency,opening_date,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        args:["keyed-account","legacy-no-phone","Keyed account","bank","INR","2026-01-01","account-key","2026-01-01","2026-01-01"]
+      });
+      await expect(legacyDb.execute({
+        sql:"INSERT INTO accounts (id,user_id,name,account_type,currency,opening_date,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        args:["duplicate-keyed-account","legacy-no-phone","Duplicate keyed account","bank","INR","2026-01-01","account-key","2026-01-01","2026-01-01"]
+      })).rejects.toThrow(/UNIQUE/i);
       await legacyDb.execute("UPDATE users SET phone_number='+14155550123' WHERE id='legacy-no-phone'");
       await expect(legacyDb.execute({
         sql:"INSERT INTO users (id,email,display_name,password_hash,phone_number,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
