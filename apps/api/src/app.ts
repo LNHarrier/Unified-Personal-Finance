@@ -10,6 +10,7 @@ import { authenticate, changePasswordAndCreateSession, createSession } from "./a
 import { config } from "./config.js";
 import { LedgerError, validateJournal } from "./ledger.js";
 import { registerApiMonitoring } from "./monitoring.js";
+import { insertInstallments } from "./installments.js";
 
 declare module "fastify" {
   interface FastifyRequest { finovaUser?: { sessionId:string; userId:string; email:string|null; phoneNumber:string|null; phoneVerifiedAt:string|null; displayName:string } }
@@ -673,7 +674,16 @@ export async function createApp() {
     if(!account.rows.length||account.rows[0].account_type!=="loan")throw new LedgerError("Select a valid loan account.");
     const id=randomUUID(),now=new Date().toISOString();
     await db.execute({sql:"INSERT INTO loans (id,user_id,account_id,lender_name,loan_type,original_principal_minor,interest_rate,start_date,tenure_months,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?, 'active',?,?)",args:[id,user.userId,body.accountId,body.lenderName,body.loanType,body.originalPrincipalMinor,body.interestRate,body.startDate,body.tenureMonths??null,now,now]});
-    if(body.tenureMonths){const monthlyPrincipal=Math.floor(body.originalPrincipalMinor/body.tenureMonths),start=new Date(`${body.startDate}T00:00:00.000Z`);for(let month=1;month<=body.tenureMonths;month++){const due=new Date(start);due.setUTCMonth(due.getUTCMonth()+month);const principal=month===body.tenureMonths?body.originalPrincipalMinor-monthlyPrincipal*(body.tenureMonths-1):monthlyPrincipal;await db.execute({sql:"INSERT INTO installments (id,user_id,loan_id,installment_number,due_date,principal_minor,interest_minor,fee_minor,total_minor,paid_minor,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,0,'scheduled',?,?)",args:[randomUUID(),user.userId,id,month,due.toISOString().slice(0,10),principal,0,0,principal,now,now]})}}
+    if(body.tenureMonths){
+      const monthlyPrincipal=Math.floor(body.originalPrincipalMinor/body.tenureMonths),start=new Date(`${body.startDate}T00:00:00.000Z`);
+      const installments=[];
+      for(let month=1;month<=body.tenureMonths;month++){
+        const due=new Date(start);due.setUTCMonth(due.getUTCMonth()+month);
+        const principal=month===body.tenureMonths?body.originalPrincipalMinor-monthlyPrincipal*(body.tenureMonths-1):monthlyPrincipal;
+        installments.push({id:randomUUID(),userId:user.userId,loanId:id,installmentNumber:month,dueDate:due.toISOString().slice(0,10),principalMinor:principal,interestMinor:0,feeMinor:0,totalMinor:principal,createdAt:now,updatedAt:now});
+      }
+      await insertInstallments(db,installments);
+    }
     return reply.code(201).send({id,status:"active"});
   });
 

@@ -2300,15 +2300,18 @@ The ledger remains authoritative for posted balances.
 - loan_id
 - installment_number
 - due_date
-- scheduled_principal_minor
-- scheduled_interest_minor
-- scheduled_fees_minor
-- scheduled_total_minor
-- paid_total_minor
+- principal_minor
+- interest_minor
+- fee_minor
+- total_minor
+- paid_minor
 - status
-- actual_payment_date
 - created_at
 - updated_at
+
+Existing databases with the earlier `scheduled_*` and `paid_total_minor` columns
+are migrated additively and retain those columns; new installment writes keep both
+column sets synchronized while that legacy schema is present.
 
 ## 30.17 credit_cards
 

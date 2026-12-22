@@ -170,4 +170,25 @@ export async function migrate(database: typeof db = db) {
     await database.execute("ALTER TABLE accounts ADD COLUMN idempotency_key TEXT");
   }
   await database.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_user_idempotency_key ON accounts(user_id,idempotency_key)");
+
+  const installmentColumns = await database.execute("PRAGMA table_info(installments)");
+  const existingInstallmentColumns = new Set(installmentColumns.rows.map((row) => String(row.name)));
+  const installmentColumnBackfills: string[] = [];
+  for (const [currentColumn, legacyColumn] of [
+    ["principal_minor", "scheduled_principal_minor"],
+    ["interest_minor", "scheduled_interest_minor"],
+    ["fee_minor", "scheduled_fees_minor"],
+    ["total_minor", "scheduled_total_minor"],
+    ["paid_minor", "paid_total_minor"]
+  ] as const) {
+    if (!existingInstallmentColumns.has(currentColumn)) {
+      await database.execute(`ALTER TABLE installments ADD COLUMN ${currentColumn} INTEGER NOT NULL DEFAULT 0`);
+      if (existingInstallmentColumns.has(legacyColumn)) {
+        installmentColumnBackfills.push(`${currentColumn}=${legacyColumn}`);
+      }
+    }
+  }
+  if (installmentColumnBackfills.length) {
+    await database.execute(`UPDATE installments SET ${installmentColumnBackfills.join(",")}`);
+  }
 }

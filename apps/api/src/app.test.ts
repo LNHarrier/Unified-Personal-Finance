@@ -470,6 +470,36 @@ describe("Finova API",()=>{
     ]));
   });
 
+  it("returns upcoming loan installments with their remaining balance",async()=>{
+    const user=await createUserWithAccount();
+    const dateParts=new Map(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));
+    const today=`${dateParts.get("year")}-${dateParts.get("month")}-${dateParts.get("day")}`;
+    const start=new Date(`${today}T00:00:00.000Z`);
+    start.setUTCDate(start.getUTCDate()-20);
+    const startDate=start.toISOString().slice(0,10);
+    const dueDate=new Date(start);
+    dueDate.setUTCMonth(dueDate.getUTCMonth()+1);
+    const account=await app.inject({
+      method:"POST",
+      url:"/api/v1/accounts",
+      headers:{authorization:`Bearer ${user.token}`},
+      payload:{name:"Home loan",accountType:"loan",currency:"INR",openingBalanceMinor:0,ownershipConfirmed:true}
+    });
+    const loanAccountId=account.json<{id:string}>().id;
+    const loan=await app.inject({
+      method:"POST",
+      url:"/api/v1/loans",
+      headers:{authorization:`Bearer ${user.token}`},
+      payload:{accountId:loanAccountId,lenderName:"Housing lender",loanType:"home",originalPrincipalMinor:120000,interestRate:"8.5",startDate,tenureMonths:12}
+    });
+    expect(loan.statusCode).toBe(201);
+    const reminders=await app.inject({method:"GET",url:"/api/v1/reminders/upcoming",headers:{authorization:`Bearer ${user.token}`}});
+    expect(reminders.statusCode).toBe(200);
+    expect(reminders.json<{items:Array<{type:string;title:string;dueDate:string;amountMinor:number}>}>().items).toEqual(expect.arrayContaining([
+      expect.objectContaining({type:"installment",title:"Housing lender installment",dueDate:dueDate.toISOString().slice(0,10),amountMinor:10000})
+    ]));
+  });
+
   it("posts imported transactions through the ledger and makes import retries idempotent",async()=>{
     const {token,accountId,categories}=await createUserWithAccount();
     const sourceReference="c".repeat(64);
