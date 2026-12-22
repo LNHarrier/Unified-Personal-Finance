@@ -146,31 +146,14 @@ export async function migrate(database: typeof db = db) {
   ], "write");
 
   const userColumns = await database.execute("PRAGMA table_info(users)");
-  const userColumnMap = new Map(userColumns.rows.map((row) => [String(row.name), Number(row.notnull)]));
   const existingUserColumns = new Set(userColumns.rows.map((row) => String(row.name)));
-  if (!userColumnMap.has("phone_number") || userColumnMap.get("email") === 1 || userColumnMap.get("password_hash") === 1) {
-    const phoneNumberColumn = existingUserColumns.has("phone_number") ? "phone_number" : "NULL";
-    const phoneVerifiedColumn = existingUserColumns.has("phone_verified_at") ? "phone_verified_at" : "NULL";
-    await database.execute("PRAGMA foreign_keys = OFF");
-    try {
-      await database.batch([
-        `CREATE TABLE IF NOT EXISTS users_phone_migration (
-          id TEXT PRIMARY KEY, email TEXT UNIQUE COLLATE NOCASE,
-          display_name TEXT NOT NULL, password_hash TEXT,
-          phone_number TEXT UNIQUE, phone_verified_at TEXT,
-          default_currency TEXT NOT NULL DEFAULT 'INR', time_zone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
-          status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-        )`,
-        `INSERT OR IGNORE INTO users_phone_migration
-          (id,email,display_name,password_hash,phone_number,phone_verified_at,default_currency,time_zone,status,created_at,updated_at)
-          SELECT id,email,display_name,password_hash,${phoneNumberColumn},${phoneVerifiedColumn},default_currency,time_zone,status,created_at,updated_at FROM users`,
-        "DROP TABLE users",
-        "ALTER TABLE users_phone_migration RENAME TO users"
-      ], "write");
-    } finally {
-      await database.execute("PRAGMA foreign_keys = ON");
-    }
+  if (!existingUserColumns.has("phone_number")) {
+    await database.execute("ALTER TABLE users ADD COLUMN phone_number TEXT");
   }
+  if (!existingUserColumns.has("phone_verified_at")) {
+    await database.execute("ALTER TABLE users ADD COLUMN phone_verified_at TEXT");
+  }
+  await database.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_number ON users(phone_number)");
 
   const accountColumns = await database.execute("PRAGMA table_info(accounts)");
   const existingAccountColumns = new Set(accountColumns.rows.map((row) => String(row.name)));

@@ -52,7 +52,7 @@ describe("schema migrations",()=>{
     expect(user.rows[0]).toMatchObject({email:"legacy@example.com",phone_number:"+14155550123",phone_verified_at:"2026-01-02",password_hash:"hash"});
     expect(sessions.rows[0]?.user_id).toBe("user-1");
     expect(accounts.rows[0]).toMatchObject({user_id:"user-1",link_method:"manual",ownership_confirmed_at:null});
-    expect(columns.rows.find(column=>column.name==="email")?.notnull).toBe(0);
+    expect(columns.rows.find(column=>column.name==="email")?.notnull).toBe(1);
     expect(columns.rows.find(column=>column.name==="phone_number")).toBeTruthy();
     expect(foreignKeyErrors.rows).toHaveLength(0);
   });
@@ -85,9 +85,18 @@ describe("schema migrations",()=>{
       await migrate(legacyDb);
 
       const user=await legacyDb.execute("SELECT email,phone_number,phone_verified_at,password_hash FROM users WHERE id='legacy-no-phone'");
+      const sessions=await legacyDb.execute("SELECT user_id FROM sessions WHERE id='legacy-session'");
+      const accounts=await legacyDb.execute("SELECT user_id FROM accounts WHERE id='legacy-account'");
       const foreignKeyErrors=await legacyDb.execute("PRAGMA foreign_key_check");
       expect(user.rows[0]).toMatchObject({email:"legacy-no-phone@example.com",phone_number:null,phone_verified_at:null,password_hash:"hash"});
+      expect(sessions.rows[0]?.user_id).toBe("legacy-no-phone");
+      expect(accounts.rows[0]?.user_id).toBe("legacy-no-phone");
       expect(foreignKeyErrors.rows).toHaveLength(0);
+      await legacyDb.execute("UPDATE users SET phone_number='+14155550123' WHERE id='legacy-no-phone'");
+      await expect(legacyDb.execute({
+        sql:"INSERT INTO users (id,email,display_name,password_hash,phone_number,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        args:["duplicate-phone","duplicate@example.com","Duplicate","hash","+14155550123","2026-01-01","2026-01-01"]
+      })).rejects.toThrow(/UNIQUE/i);
     }finally{
       await legacyDb.close();
     }
