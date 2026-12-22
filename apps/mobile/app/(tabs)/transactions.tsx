@@ -38,7 +38,7 @@ export default function Transactions(){
     let active=true;
     const load=()=>{void refresh().catch(cause=>{if(active)setError(cause instanceof Error?cause.message:"Could not load transactions.")}).finally(()=>{if(active)setLoading(false)})};
     load();
-    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},30_000);
+    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},120_000);
     const subscription=AppState.addEventListener("change",state=>{if(state==="active")load()});
     return()=>{active=false;clearInterval(interval);subscription.remove()};
   },[refresh]));

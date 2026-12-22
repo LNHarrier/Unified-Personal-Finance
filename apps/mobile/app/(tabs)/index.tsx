@@ -45,14 +45,8 @@ export default function Overview(){
     setInsight(insightData.items[0]??null);
     const reminderData=await reminderResponse.json()as {items:typeof reminders};
     setReminders(reminderData.items);
-    const accountData=await accountResponse.json()as {items:Array<Omit<(typeof accounts)[number],"balanceMinor">>};
-    const accountsWithBalances=await Promise.all(accountData.items.map(async account=>{
-      const balanceResponse=await fetch(`${API_URL}/api/v1/accounts/${account.id}/balance`,{headers});
-      if(!balanceResponse.ok)throw new Error("Could not load account balances.");
-      const balance=await balanceResponse.json()as {balanceMinor:number};
-      return {...account,balanceMinor:balance.balanceMinor};
-    }));
-    setAccounts(accountsWithBalances);
+    const accountData=await accountResponse.json()as {items:typeof accounts};
+    setAccounts(accountData.items);
     const budgetData=await budgetResponse.json()as {items:typeof budgets};
     setBudgets(budgetData.items);
     const trendData=await trendResponse.json()as {currency:string;items:FinanceTrend[]};
@@ -62,7 +56,7 @@ export default function Overview(){
   useFocusEffect(useCallback(()=>{
     const load=()=>{void refresh().catch(cause=>setError(cause instanceof Error?cause.message:"Unable to load overview."))};
     load();
-    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},30_000);
+    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},120_000);
     const subscription=AppState.addEventListener("change",state=>{if(state==="active")load()});
     return ()=>{clearInterval(interval);subscription.remove()};
   },[refresh]));

@@ -142,7 +142,9 @@ export async function migrate(database: typeof db = db) {
     )`,
     `CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id,status)`,
     `CREATE INDEX IF NOT EXISTS idx_transactions_user_date ON transactions(user_id,transaction_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_journal_lines_entry ON journal_lines(journal_entry_id)`
+    `CREATE INDEX IF NOT EXISTS idx_journal_lines_entry ON journal_lines(journal_entry_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_chart_accounts_linked_account ON chart_of_accounts(user_id,linked_financial_account_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_journal_lines_ledger_entry ON journal_lines(ledger_account_id,journal_entry_id)`
   ], "write");
 
   const userColumns = await database.execute("PRAGMA table_info(users)");

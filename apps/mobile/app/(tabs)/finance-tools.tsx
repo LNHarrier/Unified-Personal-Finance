@@ -56,14 +56,7 @@ export default function FinanceTools(){
     const failed=responses.findIndex(response=>!response.ok);
     if(failed>=0)throw new Error((bodies[failed] as {message?:string}).message??"Could not load financial tools.");
     setCurrency((bodies[0] as {currency:string}).currency);
-    const accountItems=(bodies[1] as {items:Array<Omit<Account,"balanceMinor">>}).items;
-    const balanceItems=await Promise.all(accountItems.map(async account=>{
-      const response=await fetch(`${API_URL}/api/v1/accounts/${account.id}/balance`,{headers});
-      if(!response.ok)throw new Error("Could not load linked account balances.");
-      const balance=await response.json() as {balanceMinor:number};
-      return {...account,balanceMinor:balance.balanceMinor};
-    }));
-    setAccounts(balanceItems);
+    setAccounts((bodies[1] as {items:Account[]}).items);
     setCards((bodies[2] as {items:Card[]}).items);
     setLoans((bodies[3] as {items:Loan[]}).items);
     setInstallments((bodies[4] as {items:Installment[]}).items);
@@ -76,7 +69,7 @@ export default function FinanceTools(){
     let active=true;
     const load=()=>{void refresh().catch(cause=>{if(active)setError(cause instanceof Error?cause.message:"Could not load financial tools.")}).finally(()=>{if(active)setLoading(false)})};
     load();
-    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},30_000);
+    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},120_000);
     const subscription=AppState.addEventListener("change",state=>{if(state==="active")load()});
     return()=>{active=false;clearInterval(interval);subscription.remove()};
   },[refresh]));

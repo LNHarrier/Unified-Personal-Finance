@@ -193,20 +193,16 @@ function App(){
     try{
       const reportQuery=new URLSearchParams({from:reportFrom,to:reportTo}).toString();
       const [accountData,summaryData,transactionData,categoryData,budgetData,spendingData,insightData,reminderData,trendData,cardData,loanData,installmentData,recurringData]=await Promise.all([
-        api<{items:Array<Omit<Account,"balanceMinor">>}>("/api/v1/accounts"),api<typeof summary>(`/api/v1/reports/summary?${reportQuery}`),api<{items:Transaction[]}>("/api/v1/transactions?limit=500"),api<{items:Category[]}>("/api/v1/categories"),api<{items:Budget[]}>("/api/v1/budgets"),api<{items:Array<{category_name:string;amount_minor:number;currency:string;transaction_count:number}>}>(`/api/v1/reports/categories?${reportQuery}`),api<{items:Insight[]}>("/api/v1/reports/insights"),api<{items:Reminder[]}>("/api/v1/reminders/upcoming"),api<{currency:string;items:Trend[];dailyItems:DailySpend[]}>("/api/v1/reports/trends?months=12"),api<{items:CreditCard[]}>("/api/v1/credit-cards"),api<{items:Loan[]}>("/api/v1/loans"),api<{items:Installment[]}>("/api/v1/installments"),api<{items:RecurringRule[]}>("/api/v1/recurring-rules")
+        api<{items:Account[]}>("/api/v1/accounts"),api<typeof summary>(`/api/v1/reports/summary?${reportQuery}`),api<{items:Transaction[]}>("/api/v1/transactions?limit=500"),api<{items:Category[]}>("/api/v1/categories"),api<{items:Budget[]}>("/api/v1/budgets"),api<{items:Array<{category_name:string;amount_minor:number;currency:string;transaction_count:number}>}>(`/api/v1/reports/categories?${reportQuery}`),api<{items:Insight[]}>("/api/v1/reports/insights"),api<{items:Reminder[]}>("/api/v1/reminders/upcoming"),api<{currency:string;items:Trend[];dailyItems:DailySpend[]}>("/api/v1/reports/trends?months=12"),api<{items:CreditCard[]}>("/api/v1/credit-cards"),api<{items:Loan[]}>("/api/v1/loans"),api<{items:Installment[]}>("/api/v1/installments"),api<{items:RecurringRule[]}>("/api/v1/recurring-rules")
       ]);
-      const accountsWithBalances=await Promise.all(accountData.items.map(async account=>{
-        const balance=await api<{balanceMinor:number}>(`/api/v1/accounts/${account.id}/balance`);
-        return {...account,balanceMinor:balance.balanceMinor};
-      }));
-      setAccounts(accountsWithBalances);setSummary(summaryData);setTransactions(transactionData.items);setCategories(categoryData.items);setBudgets(budgetData.items);setCreditCards(cardData.items);setLoans(loanData.items);setInstallments(installmentData.items);setRecurringRules(recurringData.items);setCategorySpending(spendingData.items);setInsights(insightData.items);setReminders(reminderData.items);setTrends(trendData.items);setDailySpend(trendData.dailyItems);setError("");
+      setAccounts(accountData.items);setSummary(summaryData);setTransactions(transactionData.items);setCategories(categoryData.items);setBudgets(budgetData.items);setCreditCards(cardData.items);setLoans(loanData.items);setInstallments(installmentData.items);setRecurringRules(recurringData.items);setCategorySpending(spendingData.items);setInsights(insightData.items);setReminders(reminderData.items);setTrends(trendData.items);setDailySpend(trendData.dailyItems);setError("");
     }catch(cause){setError(cause instanceof Error?cause.message:"Could not load your financial data.")}finally{setLoading(false)}
   },[reportFrom,reportTo]);
   useEffect(()=>{
     if(!token)return;
     void refresh();
     const refreshWhenVisible=()=>{if(document.visibilityState==="visible")void refresh()};
-    const interval=window.setInterval(refreshWhenVisible,30_000);
+    const interval=window.setInterval(refreshWhenVisible,120_000);
     window.addEventListener("focus",refreshWhenVisible);
     document.addEventListener("visibilitychange",refreshWhenVisible);
     return ()=>{

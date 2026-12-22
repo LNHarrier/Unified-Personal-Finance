@@ -27,20 +27,14 @@ export default function Accounts(){
     const headers={Authorization:`Bearer ${token}`};
     const response=await fetch(`${API_URL}/api/v1/accounts`,{headers});
     if(!response.ok)throw new Error("Could not load accounts.");
-    const accountData=(await response.json())as {items:Array<Omit<Account,"balanceMinor">>};
-    const withBalances=await Promise.all(accountData.items.map(async account=>{
-      const balanceResponse=await fetch(`${API_URL}/api/v1/accounts/${account.id}/balance`,{headers});
-      if(!balanceResponse.ok)throw new Error("Could not load account balances.");
-      const balance=(await balanceResponse.json())as {balanceMinor:number};
-      return {...account,balanceMinor:balance.balanceMinor};
-    }));
-    setItems(withBalances);setError("");
+    const accountData=(await response.json())as {items:Account[]};
+    setItems(accountData.items);setError("");
   },[]);
 
   useFocusEffect(useCallback(()=>{
     const load=()=>{void refresh().catch(cause=>setError(cause instanceof Error?cause.message:"Could not load accounts."))};
     load();
-    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},30_000);
+    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},120_000);
     const subscription=AppState.addEventListener("change",state=>{if(state==="active")load()});
     return()=>{clearInterval(interval);subscription.remove()};
   },[refresh]));

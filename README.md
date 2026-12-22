@@ -1945,6 +1945,12 @@ Android builds use the deployed Finova API origin by default. Override it with
 `EXPO_PUBLIC_API_URL` for another deployment or local development; cleartext HTTP is
 restricted to emulator loopback addresses for the SMS background worker.
 
+The dashboard returns ledger-derived account balances with the account list and batches
+historical trend reads to reduce remote database round trips. Web and Android refresh when
+the user returns to a view or foregrounds the app, with a two-minute active polling fallback.
+Render services that scale to zero can still incur platform cold-start delays; use an
+always-on instance when predictable response times are required.
+
 For local Web development, both `http://localhost:5173` and
 `http://127.0.0.1:5173` are allowed origins by default. Current registration and sign-in
 use credentials and do not send SMS; no OTP provider configuration is needed. Restart

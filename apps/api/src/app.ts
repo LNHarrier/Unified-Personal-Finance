@@ -237,7 +237,15 @@ export async function createApp() {
 
   app.get("/api/v1/accounts",async(request)=>{
     const user=request.finovaUser!;
-    const result=await db.execute({sql:"SELECT id,name,account_type,institution_name,masked_account_number,link_method,ownership_confirmation_method,ownership_confirmed_at,currency,opening_date,status,created_at FROM accounts WHERE user_id=? AND status='active' ORDER BY created_at DESC",args:[user.userId]});
+    const result=await db.execute({sql:`SELECT a.id,a.name,a.account_type,a.institution_name,a.masked_account_number,a.link_method,a.ownership_confirmation_method,a.ownership_confirmed_at,a.currency,a.opening_date,a.status,a.created_at,
+      COALESCE((
+        SELECT SUM(CASE WHEN c.normal_balance='debit' THEN jl.debit_minor-jl.credit_minor ELSE jl.credit_minor-jl.debit_minor END)
+        FROM chart_of_accounts c
+        JOIN journal_lines jl ON jl.ledger_account_id=c.id
+        JOIN journal_entries je ON je.id=jl.journal_entry_id AND je.user_id=a.user_id AND je.status='posted'
+        WHERE c.user_id=a.user_id AND c.linked_financial_account_id=a.id
+      ),0) AS balanceMinor
+      FROM accounts a WHERE a.user_id=? AND a.status='active' ORDER BY a.created_at DESC`,args:[user.userId]});
     return {items:result.rows};
   });
 
@@ -415,16 +423,24 @@ export async function createApp() {
     const to=range.to?localMidnightUtc(addDateDays(range.to,1),timeZone):null;
     const dateCondition="AND (? IS NULL OR julianday(transaction_at)>=julianday(?)) AND (? IS NULL OR julianday(transaction_at)<julianday(?))";
     const dateArgs=[from,from,to,to];
-    const income=await db.execute({sql:`SELECT COALESCE(SUM(amount_minor),0) AS total FROM transactions WHERE user_id=? AND currency=? AND transaction_type='income' AND status='posted' ${dateCondition}`,args:[user.userId,currency,...dateArgs]});
-    const expense=await db.execute({sql:`SELECT COALESCE(SUM(amount_minor),0) AS total FROM transactions WHERE user_id=? AND currency=? AND transaction_type='expense' AND status='posted' ${dateCondition}`,args:[user.userId,currency,...dateArgs]});
-    const accounts=await db.execute({sql:"SELECT id FROM accounts WHERE user_id=? AND status='active' AND currency=?",args:[user.userId,currency]});
+    const [income,expense,accountBalances]=await Promise.all([
+      db.execute({sql:`SELECT COALESCE(SUM(amount_minor),0) AS total FROM transactions WHERE user_id=? AND currency=? AND transaction_type='income' AND status='posted' ${dateCondition}`,args:[user.userId,currency,...dateArgs]}),
+      db.execute({sql:`SELECT COALESCE(SUM(amount_minor),0) AS total FROM transactions WHERE user_id=? AND currency=? AND transaction_type='expense' AND status='posted' ${dateCondition}`,args:[user.userId,currency,...dateArgs]}),
+      db.execute({sql:`SELECT c.normal_balance,
+        COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit_minor ELSE 0 END),0) AS debit,
+        COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit_minor ELSE 0 END),0) AS credit
+        FROM accounts a
+        JOIN chart_of_accounts c ON c.user_id=a.user_id AND c.linked_financial_account_id=a.id
+        LEFT JOIN journal_lines jl ON jl.ledger_account_id=c.id
+        LEFT JOIN journal_entries je ON je.id=jl.journal_entry_id AND je.user_id=a.user_id AND je.status='posted'
+        WHERE a.user_id=? AND a.status='active' AND a.currency=?
+        GROUP BY c.id,c.normal_balance`,args:[user.userId,currency]})
+    ]);
     let assets=0,liabilities=0;
-    for (const account of accounts.rows) {
-      const c=await db.execute({sql:"SELECT c.normal_balance,COALESCE(SUM(jl.debit_minor),0) debit,COALESCE(SUM(jl.credit_minor),0) credit FROM chart_of_accounts c LEFT JOIN journal_lines jl ON jl.ledger_account_id=c.id LEFT JOIN journal_entries je ON je.id=jl.journal_entry_id AND je.status='posted' WHERE c.user_id=? AND c.linked_financial_account_id=? GROUP BY c.normal_balance",args:[user.userId,String(account.id)]});
-      if (!c.rows.length) continue;
-      const debit=Number(c.rows[0].debit),credit=Number(c.rows[0].credit);
-      const balance=c.rows[0].normal_balance==="debit"?debit-credit:credit-debit;
-      if (c.rows[0].normal_balance==="credit") liabilities+=balance; else assets+=balance;
+    for (const row of accountBalances.rows) {
+      const debit=Number(row.debit),credit=Number(row.credit);
+      const balance=row.normal_balance==="debit"?debit-credit:credit-debit;
+      if (row.normal_balance==="credit") liabilities+=balance; else assets+=balance;
     }
     return {currency,incomeMinor:Number(income.rows[0]?.total??0),expenseMinor:Number(expense.rows[0]?.total??0),assetsMinor:assets,liabilitiesMinor:liabilities,netWorthMinor:assets-liabilities};
   });
@@ -437,21 +453,33 @@ export async function createApp() {
     const timeZone=String(profile.rows[0]?.time_zone??"Asia/Kolkata");
     const localParts=new Map(new Intl.DateTimeFormat("en-CA",{timeZone,year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));
     const currentYear=Number(localParts.get("year")),currentMonth=Number(localParts.get("month"));
-    const items=await Promise.all(Array.from({length:query.months},async(_,index)=>{
+    const periods=Array.from({length:query.months},(_,index)=>{
       const monthDate=new Date(Date.UTC(currentYear,currentMonth-1-(query.months-1-index),1));
       const nextMonthDate=new Date(Date.UTC(monthDate.getUTCFullYear(),monthDate.getUTCMonth()+1,1));
       const from=`${monthDate.getUTCFullYear()}-${String(monthDate.getUTCMonth()+1).padStart(2,"0")}-01`;
       const to=`${nextMonthDate.getUTCFullYear()}-${String(nextMonthDate.getUTCMonth()+1).padStart(2,"0")}-01`;
       const fromUtc=localMidnightUtc(from,timeZone),toUtc=localMidnightUtc(to,timeZone);
-      const [totals,balances]=await Promise.all([
-        db.execute({sql:"SELECT transaction_type,COALESCE(SUM(amount_minor),0) AS total FROM transactions WHERE user_id=? AND currency=? AND status='posted' AND transaction_type IN ('income','expense') AND julianday(transaction_at)>=julianday(?) AND julianday(transaction_at)<julianday(?) GROUP BY transaction_type",args:[user.userId,currency,fromUtc,toUtc]}),
-        db.execute({sql:`SELECT c.normal_balance,COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit_minor ELSE 0 END),0) AS debit,COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit_minor ELSE 0 END),0) AS credit
+      return {from,fromUtc,toUtc};
+    });
+    const trendStatements=periods.flatMap(({fromUtc,toUtc})=>[
+      {sql:"SELECT transaction_type,COALESCE(SUM(amount_minor),0) AS total FROM transactions WHERE user_id=? AND currency=? AND status='posted' AND transaction_type IN ('income','expense') AND julianday(transaction_at)>=julianday(?) AND julianday(transaction_at)<julianday(?) GROUP BY transaction_type",args:[user.userId,currency,fromUtc,toUtc]},
+      {sql:`SELECT c.normal_balance,COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.debit_minor ELSE 0 END),0) AS debit,COALESCE(SUM(CASE WHEN je.id IS NOT NULL THEN jl.credit_minor ELSE 0 END),0) AS credit
           FROM accounts a JOIN chart_of_accounts c ON c.linked_financial_account_id=a.id AND c.user_id=a.user_id
           LEFT JOIN journal_lines jl ON jl.ledger_account_id=c.id
           LEFT JOIN journal_entries je ON je.id=jl.journal_entry_id AND je.user_id=a.user_id AND je.status='posted' AND julianday(je.effective_at)<julianday(?)
           WHERE a.user_id=? AND a.status='active' AND a.currency=? AND c.account_class IN ('asset','liability')
-          GROUP BY c.id,c.normal_balance`,args:[toUtc,user.userId,currency]})
-      ]);
+          GROUP BY c.id,c.normal_balance`,args:[toUtc,user.userId,currency]}
+    ]);
+    const today=`${currentYear}-${String(currentMonth).padStart(2,"0")}-${String(Number(localParts.get("day"))).padStart(2,"0")}`;
+    const dailyFrom=addDateDays(today,-29),dailyTo=addDateDays(today,1);
+    const [trendResults,dailyRows]=await Promise.all([
+      db.batch(trendStatements,"read"),
+      db.execute({sql:"SELECT transaction_at,amount_minor FROM transactions WHERE user_id=? AND currency=? AND transaction_type='expense' AND status='posted' AND julianday(transaction_at)>=julianday(?) AND julianday(transaction_at)<julianday(?)",args:[user.userId,currency,localMidnightUtc(dailyFrom,timeZone),localMidnightUtc(dailyTo,timeZone)]})
+    ]);
+    const items=periods.map(({from},index)=>{
+      const totals=trendResults[index*2];
+      const balances=trendResults[index*2+1];
+      if(!totals||!balances)throw new Error("Trend query batch returned incomplete results.");
       const incomeMinor=Number(totals.rows.find(row=>row.transaction_type==="income")?.total??0);
       const expenseMinor=Number(totals.rows.find(row=>row.transaction_type==="expense")?.total??0);
       let assetsMinor=0,liabilitiesMinor=0;
@@ -467,11 +495,7 @@ export async function createApp() {
         netCashFlowMinor:incomeMinor-expenseMinor,
         netWorthMinor:assetsMinor-liabilitiesMinor
       };
-    }));
-    const today=`${currentYear}-${String(currentMonth).padStart(2,"0")}-${String(Number(localParts.get("day"))).padStart(2,"0")}`;
-    const dailyFrom=addDateDays(today,-29),dailyTo=addDateDays(today,1);
-    const [dailyStartUtc,dailyEndUtc]=[localMidnightUtc(dailyFrom,timeZone),localMidnightUtc(dailyTo,timeZone)];
-    const dailyRows=await db.execute({sql:"SELECT transaction_at,amount_minor FROM transactions WHERE user_id=? AND currency=? AND transaction_type='expense' AND status='posted' AND julianday(transaction_at)>=julianday(?) AND julianday(transaction_at)<julianday(?)",args:[user.userId,currency,dailyStartUtc,dailyEndUtc]});
+    });
     const dayAmounts=new Map<string,number>();
     const localDayFormatter=new Intl.DateTimeFormat("en-CA",{timeZone,year:"numeric",month:"2-digit",day:"2-digit"});
     for(const row of dailyRows.rows){

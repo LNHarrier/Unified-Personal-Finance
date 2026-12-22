@@ -57,6 +57,15 @@ describe("Finova API",()=>{
     expect(identity.json<{user:{id:string}}>().user.id).toBe(user.userId);
   });
 
+  it("returns ledger balances with the account list",async()=>{
+    const user=await createUserWithAccount();
+    const response=await app.inject({method:"GET",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`}});
+    expect(response.statusCode).toBe(200);
+    expect(response.json<{items:Array<{id:string;balanceMinor:number}>}>().items).toEqual([
+      expect.objectContaining({id:user.accountId,balanceMinor:100000})
+    ]);
+  });
+
   it("registers with email, mobile and password without verifying ownership or creating financial accounts",async()=>{
     const email=`${randomUUID()}@example.com`;
     const phoneNumber=`+1415${Math.floor(1000000+Math.random()*8999999)}`;
