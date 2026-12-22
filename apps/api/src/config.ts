@@ -1,48 +1,60 @@
 import "dotenv/config";
 
-type ProductionConfig = {
-  jwtSecret: string;
-  databaseUrl: string;
-  databaseAuthToken?: string;
-  corsOrigins: string[];
-};
+const defaultJwtSecret = "development-only-secret-change-before-production-32-chars";
 
-export function validateProductionConfig(value: ProductionConfig): void {
-  if (value.jwtSecret.length < 32
-    || value.jwtSecret === "development-only-secret-change-before-use") {
-    throw new Error("JWT_SECRET must be at least 32 characters in production.");
+export function validateProductionConfiguration(environment: NodeJS.ProcessEnv) {
+  if (environment.NODE_ENV !== "production") return;
+
+  const problems: string[] = [];
+  const jwtSecret = environment.JWT_SECRET ?? "";
+  if (jwtSecret.length < 32 || jwtSecret === defaultJwtSecret) {
+    problems.push("JWT_SECRET must be explicitly configured with at least 32 characters");
   }
-  if (!value.databaseUrl.startsWith("libsql://") && !value.databaseUrl.startsWith("https://")) {
-    throw new Error("Production DATABASE_URL must use a secure remote libSQL endpoint.");
+
+  const databaseUrl = environment.DATABASE_URL ?? "";
+  if (!databaseUrl.startsWith("libsql://") && !databaseUrl.startsWith("https://")) {
+    problems.push("DATABASE_URL must use a remote TLS-protected libSQL endpoint");
   }
-  if (!value.databaseAuthToken?.trim()) {
-    throw new Error("DATABASE_AUTH_TOKEN must be set for the production database.");
+  if (!environment.DATABASE_AUTH_TOKEN?.trim()) {
+    problems.push("DATABASE_AUTH_TOKEN must be configured");
   }
-  if (value.corsOrigins.length === 0) {
-    throw new Error("CORS_ORIGINS must include the production web origin.");
-  }
-  for (const origin of value.corsOrigins) {
-    let parsed: URL;
+
+  const origins = (environment.CORS_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean);
+  const hasInvalidOrigin = origins.some((origin) => {
     try {
-      parsed = new URL(origin);
+      const parsed = new URL(origin);
+      return parsed.protocol !== "https:" || parsed.origin !== origin;
     } catch {
-      throw new Error("CORS_ORIGINS must contain valid HTTPS origins.");
+      return true;
     }
-    if (parsed.protocol !== "https:" || parsed.origin !== origin) {
-      throw new Error("CORS_ORIGINS must contain valid HTTPS origins without paths.");
-    }
+  });
+  if (origins.length === 0 || hasInvalidOrigin) {
+    problems.push("CORS_ORIGINS must contain exact HTTPS origins");
+  }
+
+  if (problems.length > 0) {
+    throw new Error(`Invalid production configuration: ${problems.join("; ")}.`);
   }
 }
+
+validateProductionConfiguration(process.env);
+
+const configuredCorsOrigins = (process.env.CORS_ORIGINS ?? "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const developmentCorsOrigins = process.env.NODE_ENV === "production"
+  ? []
+  : ["http://localhost:5173", "http://127.0.0.1:5173"];
 
 export const config = {
   port: Number(process.env.PORT ?? 3001),
   host: process.env.HOST ?? "0.0.0.0",
-  databaseUrl: process.env.DATABASE_URL ?? "file:./data/upf.db",
-  databaseAuthToken: process.env.DATABASE_AUTH_TOKEN,
-  jwtSecret: process.env.JWT_SECRET ?? "development-only-secret-change-before-use",
-  corsOrigins: (process.env.CORS_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean),
+  databaseUrl: process.env.DATABASE_URL ?? "file:./data/finova.db",
+  jwtSecret: process.env.JWT_SECRET ?? defaultJwtSecret,
+  otpProvider: process.env.OTP_PROVIDER ?? "",
+  twilioAccountSid: process.env.TWILIO_ACCOUNT_SID ?? "",
+  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN ?? "",
+  twilioVerifyServiceSid: process.env.TWILIO_VERIFY_SERVICE_SID ?? "",
+  corsOrigins: [...new Set([...configuredCorsOrigins, ...developmentCorsOrigins])],
 };
-
-if (process.env.NODE_ENV === "production") {
-  validateProductionConfig(config);
-}

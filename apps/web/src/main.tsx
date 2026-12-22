@@ -1,1388 +1,367 @@
-import React, { useEffect, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { api, downloadCsv, downloadJson, getToken, setToken } from "./api.js";
+import React,{useCallback,useEffect,useState} from "react";
+import {createRoot} from "react-dom/client";
+import {api,getToken,setToken} from "./api";
+import {ImportPage} from "./ImportPage";
+import {getAvailableBalanceMinor} from "./dashboardData";
+import {CashFlowChart,DailySpendChart,DonutChart,HorizontalBarChart,NetWorthChart}from "./Charts";
 import "./styles.css";
+import "./import.css";
+import "./design-system.css";
 
-type Account = { id: string; name: string; account_type: string; currency: string; status: string };
-type Transaction = { id: string; transaction_type: string; amount_minor: number; currency: string; account_name: string; category_id?: string | null; category_name?: string; payee_name?: string; description?: string | null; transaction_at: string; status: string; source_type: string };
-type TransactionFilters = { search: string; transactionType: string; accountId: string; from: string; to: string; sort: string };
-type Budget = { id: string; name: string; period_type: string; start_date: string; end_date: string; total_limit_minor: number; spent_minor: number; currency: string; category_names?: string };
-type BudgetAllocation = { categoryId: string; limitMinor: number };
-type BudgetCategoryPerformance = { categoryId: string; categoryName: string; limitMinor: number; spentMinor: number; remainingMinor: number; utilizationPercent: number };
-type BudgetPerformance = { categoryAllocations: BudgetCategoryPerformance[] };
-type Loan = { id: string; account_id: string; lender_name: string; loan_type: string; original_principal_minor: number; interest_rate: string; start_date: string; tenure_months: number | null };
-type Card = { id: string; account_id: string; card_name: string; issuer?: string; currency: string; credit_limit_minor: number; outstanding_minor: number; available_limit_minor: number; linked_payment_account_id?: string | null };
-type CardStatement = { from: string; to: string; currency: string; openingBalanceMinor: number; closingBalanceMinor: number; items: Array<{ journal_entry_id: string; effective_at: string; description: string; amount_minor: number }> };
-type RecurringRule = { id: string; transaction_type: "income" | "expense"; amount_minor: number; currency: string; account_id: string; frequency: string; interval_value: number; start_date: string; end_date?: string | null; next_occurrence: string; auto_post_policy: string };
-type Installment = { id: string; loan_id: string; installment_number: number; due_date: string; scheduled_principal_minor: number; scheduled_interest_minor: number; scheduled_fees_minor: number; scheduled_total_minor: number; paid_total_minor: number; status: string };
-type Category = { id: string; name: string; category_type: "income" | "expense" };
-type CategorySpending = { category_id: string | null; category_name: string; currency: string; amount_minor: number; transaction_count: number };
-type CashFlowRow = { date: string; currency: string; income_minor: number; expense_minor: number; net_minor: number };
-type Reminder = { key: string; sourceType: "recurring" | "installment" | "credit_card"; sourceId: string; title: string; dueDate: string; amountMinor: number; currency: string; status: "scheduled" | "snoozed"; snoozeUntil: string | null };
-type Insights = { incomeMinor: number; expenseMinor: number; savingsMinor: number; savingsRate: number; expenseChangePercent: number; topCategory: { categoryName: string; amountMinor: number } | null; largestExpense: { description: string; amountMinor: number; currency: string } | null; alerts: Array<{ code: string; title: string; message: string }>; budgetAlerts: Array<{ name: string; spentMinor: number; limitMinor: number; utilizationPercent: number }> };
-type SharedExpense = { id: string; title: string; amount_minor: number; currency: string; expense_date: string; status: string; participants: Array<{ id: string; participant_name: string; share_minor: number; paid_minor: number; status: string }> };
-type Subscription = { name:string; categoryName:string; currency:string; averageAmountMinor:number; lastPaidDate:string; nextExpectedDate:string; paymentCount:number; cadenceDays:number };
-type ImportBatch = { id: string; file_name: string; status: string; total_rows: number; accepted_rows: number; duplicate_rows: number; rejected_rows: number; created_at: string; account_currency?: string };
-type ImportRow = { id: string; row_number: number; raw_description?: string; transaction_date?: string; debit_minor: number; credit_minor: number; balance_minor?: number | null; validation_status: string; duplicate_status: string; linked_transaction_id?: string };
-type ImportReconciliation = {
-  status: "not_provided" | "matched" | "discrepancy" | "incomplete";
-  openingBalanceMinor: number | null;
-  calculatedClosingBalanceMinor: number | null;
-  reportedClosingBalanceMinor: number | null;
-  checkedRows: number;
-  missingBalanceRows: number[];
-  invalidBalanceRows: number[];
-  invalidRows: number[];
-  discrepancies: Array<{ rowNumber: number; expectedBalanceMinor: number; reportedBalanceMinor: number; differenceMinor: number }>;
+type Account={id:string;name:string;account_type:string;institution_name?:string;masked_account_number?:string|null;currency:string;opening_date:string;status:string;balanceMinor:number};
+type Transaction={id:string;transaction_type:"income"|"expense"|"transfer";amount_minor:number;currency:string;description?:string;transaction_at:string;status:string;account_name:string;category_name?:string};
+type Category={id:string;name:string;category_type:"income"|"expense"};
+type Budget={id:string;name:string;period_type:string;start_date:string;end_date:string;total_limit_minor:number;spent_minor:number;currency:string};
+type Insight={type:string;severity:"info"|"warning";title:string;description:string};
+type Reminder={id:string;type:string;title:string;dueDate:string;amountMinor:number;currency:string;accountName:string};
+type CreditCard={id:string;account_id:string;card_name:string;issuer:string|null;credit_limit_minor:number;statement_day:number|null;due_day:number|null;currency:string};
+type Loan={id:string;account_id:string;lender_name:string;loan_type:string;original_principal_minor:number;interest_rate:string;start_date:string;tenure_months:number|null};
+type Installment={id:string;loan_id:string;installment_number:number;due_date:string;principal_minor:number;interest_minor:number;fee_minor:number;total_minor:number;paid_minor:number;status:string;lender_name:string};
+type RecurringRule={id:string;transaction_type:"income"|"expense";amount_minor:number;currency:string;frequency:string;interval_value:number;next_occurrence:string;account_id:string;category_id:string|null};
+type Trend={month:string;incomeMinor:number;expenseMinor:number;netCashFlowMinor:number;netWorthMinor:number};
+type DailySpend={date:string;expenseMinor:number};
+
+const money=(minor:number,currency="INR")=>new Intl.NumberFormat("en-IN",{style:"currency",currency,maximumFractionDigits:2}).format(minor/100);
+const merchantInitials=(transaction:Transaction)=>{
+  const words=(transaction.description||transaction.category_name||transaction.transaction_type).match(/[A-Za-z0-9]+/g)||[];
+  return words.slice(0,2).map(word=>word[0]).join("").toUpperCase()||"₹";
 };
+const initialReportEnd=(()=>{const now=new Date();now.setMinutes(now.getMinutes()-now.getTimezoneOffset());return now.toISOString().slice(0,10)})();
+const initialReportStart=`${initialReportEnd.slice(0,7)}-01`;
 
-function money(minor: number, currency = "INR") {
-  return new Intl.NumberFormat("en-IN", { style: "currency", currency }).format(minor / 100);
-}
-
-function transactionQuery(filters: TransactionFilters, endpoint = "/transactions") {
-  const params = new URLSearchParams();
-  if (filters.search.trim()) params.set("search", filters.search.trim());
-  if (filters.transactionType) params.set("transactionType", filters.transactionType);
-  if (filters.accountId) params.set("accountId", filters.accountId);
-  if (filters.from) params.set("from", filters.from);
-  if (filters.to) params.set("to", filters.to);
-  if (filters.sort) params.set("sort", filters.sort);
-  const query = params.toString();
-  return `/api/v1${endpoint}${query ? `?${query}` : ""}`;
-}
-
-function Login({ onLogin }: { onLogin: (token: string) => void }) {
-  const [mode, setMode] = useState<"login" | "register">("login");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [error, setError] = useState("");
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError("");
-    try {
-      const path = mode === "login" ? "/api/v1/auth/login" : "/api/v1/auth/register";
-      const body = mode === "login"
-        ? { email, password }
-        : { email, password, displayName };
-      const result = await api<{ token: string }>(path, { method: "POST", body: JSON.stringify(body) });
-      setToken(result.token);
-      onLogin(result.token);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Authentication failed");
-    }
-  };
-  return (
-    <main className="auth">
-      <section className="auth-brand">
-        <div className="mark">F</div>
-        <h1>Finova</h1>
-        <p>Your complete financial life, in one place.</p>
-      </section>
-      <form className="card auth-card" onSubmit={submit}>
-        <p className="eyebrow">UNIFIED PERSONAL FINANCE</p>
-        <h2>{mode === "login" ? "Welcome back" : "Create your account"}</h2>
-        {mode === "register" && <label>Display name<input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required /></label>}
-        <label>Email<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /></label>
-        <label>Password<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required /></label>
-        {error && <p className="error">{error}</p>}
-        <button className="primary" type="submit">{mode === "login" ? "Sign in" : "Create account"}</button>
-        <button className="text" type="button" onClick={() => setMode(mode === "login" ? "register" : "login")}>
-          {mode === "login" ? "New here? Create account" : "Already registered? Sign in"}
-        </button>
-      </form>
-    </main>
-  );
-}
-
-function App() {
-  const [token, setAuthToken] = useState(getToken());
-  const [page, setPage] = useState("Dashboard");
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [transactionError, setTransactionError] = useState("");
-  const [exportError, setExportError] = useState("");
-  const [loadError, setLoadError] = useState("");
-  const [transactionFilters, setTransactionFilters] = useState<TransactionFilters>({
-    search: "",
-    transactionType: "",
-    accountId: "",
-    from: "",
-    to: "",
-    sort: "newest",
-  });
-  const [activeTransactionFilters, setActiveTransactionFilters] = useState<TransactionFilters>({
-    search: "",
-    transactionType: "",
-    accountId: "",
-    from: "",
-    to: "",
-    sort: "newest",
-  });
-  const [budgets, setBudgets] = useState<Budget[]>([]);
-  const [loans, setLoans] = useState<Loan[]>([]);
-  const [installments, setInstallments] = useState<Installment[]>([]);
-  const [activeLoanScheduleId, setActiveLoanScheduleId] = useState("");
-  const [paymentInstallment, setPaymentInstallment] = useState<Installment | null>(null);
-  const [loanError, setLoanError] = useState("");
-  const [cards, setCards] = useState<Card[]>([]);
-  const [cardError, setCardError] = useState("");
-  const [cardAction, setCardAction] = useState<{ card: Card; mode: "purchase" | "payment" } | null>(null);
-  const [selectedCardStatement, setSelectedCardStatement] = useState<{ cardId: string; statement: CardStatement } | null>(null);
-  const [statementLoadingId, setStatementLoadingId] = useState("");
-  const [recurringRules, setRecurringRules] = useState<RecurringRule[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [imports, setImports] = useState<ImportBatch[]>([]);
-  const [selectedImport, setSelectedImport] = useState<{ batch: ImportBatch; rows: ImportRow[]; reconciliation: ImportReconciliation } | null>(null);
-  const [acknowledgeReconciliation, setAcknowledgeReconciliation] = useState(false);
-  const [importAccountId, setImportAccountId] = useState("");
-  const [importError, setImportError] = useState("");
-  const [importing, setImporting] = useState(false);
-  const [summary, setSummary] = useState({ incomeMinor: 0, expenseMinor: 0, assetsMinor: 0, liabilitiesMinor: 0, netWorthMinor: 0 });
-  const [reportSummary, setReportSummary] = useState({ incomeMinor: 0, expenseMinor: 0, assetsMinor: 0, liabilitiesMinor: 0, netWorthMinor: 0 });
-  const [reportFilters, setReportFilters] = useState({ from: "", to: "" });
-  const [reportError, setReportError] = useState("");
-  const [categorySpending, setCategorySpending] = useState<CategorySpending[]>([]);
-  const [cashFlow, setCashFlow] = useState<CashFlowRow[]>([]);
-  const [reminders, setReminders] = useState<Reminder[]>([]);
-  const [insights, setInsights] = useState<Insights | null>(null);
-  const [sharedExpenses, setSharedExpenses] = useState<SharedExpense[]>([]);
-  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
-  const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
-  const [editingBudget, setEditingBudget] = useState<Budget | null>(null);
-  const [modal, setModal] = useState<"account" | "transaction" | "transfer" | "budget" | "loan" | "card" | "recurring" | "shared" | null>(null);
-
-  const loadTransactions = async (filters: TransactionFilters = activeTransactionFilters) => {
-    try {
-      const data = await api<{ items: Transaction[] }>(transactionQuery(filters));
-      setTransactions(data.items);
-      setTransactionError("");
-    } catch (cause) {
-      setTransactionError(cause instanceof Error ? cause.message : "Could not load transactions.");
-    }
-  };
-
-  const refresh = async () => {
-    const [accountData, summaryData, budgetData, loanData, cardData, recurringData, installmentData, categoryData, importData, reminderData, sharedExpenseData, subscriptionData] = await Promise.all([
-      api<{ items: Account[] }>("/api/v1/accounts"),
-      api<typeof summary>("/api/v1/reports/summary"),
-      api<{ items: Budget[] }>("/api/v1/budgets"),
-      api<{ items: Loan[] }>("/api/v1/loans"),
-      api<{ items: Card[] }>("/api/v1/credit-cards"),
-      api<{ items: RecurringRule[] }>("/api/v1/recurring-rules"),
-      api<{ items: Installment[] }>("/api/v1/installments"),
-      api<{ items: Category[] }>("/api/v1/categories"),
-      api<{ items: ImportBatch[] }>("/api/v1/imports"),
-      api<{ items: Reminder[] }>("/api/v1/reminders/upcoming"),
-      api<{ items: SharedExpense[] }>("/api/v1/shared-expenses"),
-      api<{ items: Subscription[] }>("/api/v1/reports/subscriptions"),
-    ]);
-    setAccounts(accountData.items);
-    setSummary(summaryData);
-    setReportSummary(summaryData);
-    setBudgets(budgetData.items);
-    setLoans(loanData.items);
-    setCards(cardData.items);
-    setRecurringRules(recurringData.items);
-    setInstallments(installmentData.items);
-    setCategories(categoryData.items);
-    setImports(importData.items);
-    setReminders(reminderData.items);
-    setSharedExpenses(sharedExpenseData.items);
-    setSubscriptions(subscriptionData.items);
-    setCardError("");
-    setImportAccountId((current) => current || accountData.items[0]?.id || "");
-    setLoadError("");
-    await loadTransactions();
-  };
-
-  useEffect(() => {
-    if (token) refresh().catch((cause) => setLoadError(cause instanceof Error ? cause.message : "Could not load account data."));
-  }, [token]);
-
-  useEffect(() => {
-    if (!token || page !== "Reports") return;
-    const params = new URLSearchParams();
-    if (reportFilters.from) params.set("from", reportFilters.from);
-    if (reportFilters.to) params.set("to", reportFilters.to);
-    const queryString = params.toString();
-    const reportQuery = queryString ? `?${queryString}` : "";
-    Promise.all([
-      api<typeof reportSummary>(`/api/v1/reports/summary${reportQuery}`),
-      api<{ items: CategorySpending[] }>(`/api/v1/reports/categories${reportQuery}`),
-      api<{ items: CashFlowRow[] }>(`/api/v1/reports/cash-flow${reportQuery}`),
-      api<Insights>(`/api/v1/reports/insights${reportQuery}`),
-    ])
-      .then(([summaryData, categoryData, cashFlowData, insightData]) => {
-        setReportSummary(summaryData);
-        setCategorySpending(categoryData.items);
-        setCashFlow(cashFlowData.items);
-        setInsights(insightData);
-        setReportError("");
-      })
-      .catch((cause) => setReportError(cause instanceof Error ? cause.message : "Could not load filtered report."));
-  }, [token, page, reportFilters.from, reportFilters.to]);
-
-  if (!token) return <Login onLogin={(nextToken) => setAuthToken(nextToken)} />;
-
-  const logout = () => {
-    api("/api/v1/auth/logout", { method: "POST", body: "{}" }).catch(() => undefined);
-    setToken(null);
-    setAuthToken(null);
-  };
-  const uploadStatement = async (file?: File) => {
-    if (!file) return;
-    setImportError("");
-    setImporting(true);
-    try {
-      if (!importAccountId) throw new Error("Create or select an account before importing.");
-      if (file.size > 10 * 1024 * 1024) throw new Error("Statement files must be 10 MB or smaller.");
-      const { parseStatementFile } = await import("./statementParser.js");
-      const { fileType, rows } = await parseStatementFile(file);
-      if (rows.length > 2000) throw new Error("A statement import can contain at most 2,000 transaction rows.");
-      const hashBuffer = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-      const fileHash = Array.from(new Uint8Array(hashBuffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      await api("/api/v1/imports", {
-        method: "POST",
-        body: JSON.stringify({
-          accountId: importAccountId,
-          fileName: file.name,
-          fileType,
-          fileHash,
-          rows,
-        }),
-      });
-      await refresh();
-    } catch (cause) {
-      setImportError(cause instanceof Error ? cause.message : "Import failed.");
-    } finally {
-      setImporting(false);
-    }
-  };
-  const reviewImport = async (id: string) => {
-    try {
-      const preview = await api<{ batch: ImportBatch; rows: ImportRow[]; reconciliation: ImportReconciliation }>(`/api/v1/imports/${id}/preview`);
-      setSelectedImport(preview);
-      setAcknowledgeReconciliation(false);
-      setImportError("");
-    } catch (cause) {
-      setImportError(cause instanceof Error ? cause.message : "Unable to preview import.");
-    }
-  };
-  const approveAndConfirm = async () => {
-    if (!selectedImport) return;
-    setImportError("");
-    try {
-      for (const row of selectedImport.rows) {
-        if (row.validation_status !== "approved") {
-          await api(`/api/v1/imports/${selectedImport.batch.id}/rows/${row.id}/approve`, { method: "POST", body: "{}" });
-        }
-      }
-      await api(`/api/v1/imports/${selectedImport.batch.id}/confirm`, { method: "POST", body: "{}" });
-      setSelectedImport(null);
-      setAcknowledgeReconciliation(false);
-      await refresh();
-    } catch (cause) {
-      setImportError(cause instanceof Error ? cause.message : "Could not confirm import.");
-    }
-  };
-  const cancelImport = async () => {
-    if (!selectedImport) return;
-    setImportError("");
-    try {
-      await api(`/api/v1/imports/${selectedImport.batch.id}/cancel`, { method: "POST", body: "{}" });
-      setSelectedImport(null);
-      setAcknowledgeReconciliation(false);
-      await refresh();
-    } catch (cause) {
-      setImportError(cause instanceof Error ? cause.message : "Could not cancel import.");
-    }
-  };
-  const applyTransactionFilters = (event: React.FormEvent) => {
-    event.preventDefault();
-    const next = { ...transactionFilters };
-    setActiveTransactionFilters(next);
-    void loadTransactions(next);
-  };
-  const clearTransactionFilters = () => {
-    const empty: TransactionFilters = {
-      search: "",
-      transactionType: "",
-      accountId: "",
-      from: "",
-      to: "",
-      sort: "newest",
-    };
-    setTransactionFilters(empty);
-    setActiveTransactionFilters(empty);
-    void loadTransactions(empty);
-  };
-  const reverseTransaction = async (id: string) => {
-    if (!window.confirm("Reverse this posted transaction? A reversal will preserve the original ledger entry.")) return;
-    setTransactionError("");
-    try {
-      await api(`/api/v1/transactions/${id}/reverse`, { method: "POST", body: "{}" });
-      await refresh();
-    } catch (cause) {
-      setTransactionError(cause instanceof Error ? cause.message : "Could not reverse transaction.");
-    }
-  };
-  const setReminderState = async (reminder: Reminder, status: "dismissed" | "completed" | "snoozed", snoozeUntil?: string) => {
-    try {
-      await api(`/api/v1/reminders/${encodeURIComponent(reminder.key)}/state`, {
-        method: "POST",
-        body: JSON.stringify({
-          status,
-          snoozeUntil,
-          sourceType: reminder.sourceType,
-          sourceId: reminder.sourceId,
-          dueDate: reminder.dueDate,
-        }),
-      });
-      await refresh();
-    } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "Could not update reminder.");
-    }
-  };
-  const settleSharedParticipant = async (expense: SharedExpense, participantName: string, amountMinor: number) => {
-    try {
-      await api(`/api/v1/shared-expenses/${expense.id}/settle`, {
+function Login({onLogin,notice}:{onLogin:(token:string)=>void;notice?:string}){
+  const [mode,setMode]=useState<"login"|"register">("login");
+  const [email,setEmail]=useState("");const [password,setPassword]=useState("");const [displayName,setDisplayName]=useState("");
+  const [phoneNumber,setPhoneNumber]=useState("");
+  const [error,setError]=useState("");const [saving,setSaving]=useState(false);
+  const submit=async(event:React.FormEvent)=>{
+    event.preventDefault();if(saving)return;setSaving(true);setError("");
+    try{
+      const result=await api<{token:string}>(mode==="register"?"/api/v1/auth/register":"/api/v1/auth/login",{
         method:"POST",
-        body:JSON.stringify({ participantName, amountMinor }),
+        body:JSON.stringify(mode==="register"?{email,phoneNumber,displayName,password}:{email,password})
       });
-      await refresh();
-    } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "Could not record settlement.");
-    }
+      setToken(result.token);onLogin(result.token);
+    }catch(cause){setError(cause instanceof Error?cause.message:"Authentication failed")}finally{setSaving(false)}
   };
-  const exportTransactions = async () => {
-    setExportError("");
-    try {
-      await downloadCsv(transactionQuery(activeTransactionFilters, "/exports/transactions.csv"), "transactions.csv");
-    } catch (cause) {
-      setExportError(cause instanceof Error ? cause.message : "Could not export transactions.");
-    }
-  };
-  const exportTransactionsJson = async () => {
-    setExportError("");
-    try {
-      await downloadJson("/api/v1/exports/transactions.json","transactions.json");
-    } catch (cause) {
-      setExportError(cause instanceof Error ? cause.message : "Could not export JSON.");
-    }
-  };
-  const exportBackup = async () => {
-    setExportError("");
-    try {
-      await downloadJson("/api/v1/exports/backup.json","finova-backup.json");
-    } catch (cause) {
-      setExportError(cause instanceof Error ? cause.message : "Could not export backup.");
-    }
-  };
-  const archiveBudget = async (id: string) => {
-    if (!window.confirm("Archive this budget? Its history will be preserved, but it will no longer appear in active budgets.")) return;
-    try {
-      await api(`/api/v1/budgets/${id}/archive`, { method: "POST", body: "{}" });
-      await refresh();
-    } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "Could not archive budget.");
-    }
-  };
-  const archiveRecurringRule = async (id: string) => {
-    if (!window.confirm("Archive this recurring rule? No further occurrences will be scheduled.")) return;
-    try {
-      await api(`/api/v1/recurring-rules/${id}/archive`, { method: "POST", body: "{}" });
-      await refresh();
-    } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "Could not archive recurring rule.");
-    }
-  };
-  const confirmRecurringRule = async (id: string) => {
-    if (!window.confirm("Post the next recurring occurrence to the ledger?")) return;
-    try {
-      await api(`/api/v1/recurring-rules/${id}/confirm`, { method:"POST", body:"{}" });
-      await refresh();
-    } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : "Could not confirm recurring occurrence.");
-    }
-  };
-  const generateLoanSchedule = async (loan: Loan) => {
-    setLoanError("");
-    if (!window.confirm("Generate an estimated repayment schedule? This will not post payments.")) return;
-    try {
-      await api(`/api/v1/loans/${loan.id}/schedule`, {
-        method: "POST",
-        body: JSON.stringify({
-          principalMinor: loan.original_principal_minor,
-          annualInterestPercent: Number(loan.interest_rate),
-          tenureMonths: loan.tenure_months ?? 12,
-        }),
-      });
-      setActiveLoanScheduleId(loan.id);
-      await refresh();
-    } catch (cause) {
-      setLoanError(cause instanceof Error ? cause.message : "Could not generate the repayment schedule.");
-    }
-  };
-  const recordInstallmentPayment = async () => {
-    setPaymentInstallment(null);
-    setLoanError("");
-    await refresh().catch((cause) => setLoanError(cause instanceof Error ? cause.message : "Could not refresh loan data."));
-  };
-  const loadCardStatement = async (card: Card) => {
-    setCardError("");
-    setStatementLoadingId(card.id);
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      const from = `${today.slice(0, 7)}-01`;
-      const statement = await api<CardStatement>(`/api/v1/credit-cards/${card.id}/statement?from=${from}&to=${today}`);
-      setSelectedCardStatement({ cardId: card.id, statement });
-    } catch (cause) {
-      setCardError(cause instanceof Error ? cause.message : "Could not load card statement.");
-    } finally {
-      setStatementLoadingId("");
-    }
-  };
-  const navigation = ["Dashboard", "Accounts", "Transactions", "Budgets", "Recurring", "Reminders", "Shared", "Subscriptions", "Loans", "Cards", "Imports", "Reports"];
-  const displayedSummary = page === "Reports" ? reportSummary : summary;
-  const paymentLoan = paymentInstallment ? loans.find((loan) => loan.id === paymentInstallment.loan_id) : undefined;
-  const paymentCurrency = accounts.find((account) => account.id === paymentLoan?.account_id)?.currency ?? "INR";
-  const importCurrency = selectedImport?.batch.account_currency ?? "INR";
-  const importRequiresAcknowledgement = selectedImport?.reconciliation.status === "discrepancy"
-    || selectedImport?.reconciliation.status === "incomplete";
-  const maxSpendingByCurrency = categorySpending.reduce<Record<string, number>>((totals, item) => {
-    totals[item.currency] = Math.max(totals[item.currency] ?? 0, item.amount_minor);
-    return totals;
-  }, {});
+  const switchMode=(next:"login"|"register")=>{setMode(next);setError("")};
+  return <main className="auth-page">
+    <section className="auth-brand"><div className="brand-lockup"><div className="brand-mark"><span /></div><strong>Finova</strong></div><h1>Know every rupee.</h1><p>One calm place to manage your money, accounts, budgets and future payments.</p><div className="auth-preview"><div className="preview-ring"><div><small>YOUR FINANCES</small><b>In one clear view</b></div></div><div className="preview-bars"><span /><span /><span /></div></div></section>
+    <form className="auth-card" onSubmit={submit}>
+      <p className="eyebrow">PERSONAL FINANCE</p><h2>{mode==="register"?"Create your account":"Welcome back"}</h2><p className="muted">{mode==="register"?"Create your Finova profile with your contact details and a secure password.":"Sign in with your email and password."}</p>
+      {notice&&<p className="error">{notice}</p>}
+      {mode==="register"&&<><label>Full name<input autoComplete="name"value={displayName}onChange={event=>setDisplayName(event.target.value)}required maxLength={100}/></label><label>Mobile number<input type="tel"inputMode="tel"autoComplete="tel"placeholder="+919876543210"value={phoneNumber}onChange={event=>setPhoneNumber(event.target.value)}required pattern="^\+[1-9]\d{7,14}$"/></label></>}
+      <label>Email<input type="email"autoComplete="email"value={email}onChange={event=>setEmail(event.target.value)}required maxLength={254}/></label>
+      <label>Password<input type="password"autoComplete={mode==="register"?"new-password":"current-password"}value={password}onChange={event=>setPassword(event.target.value)}required minLength={mode==="register"?12:1}maxLength={128}/></label>
+      {mode==="register"&&<p className="muted">Your mobile number is saved as unverified contact information. No SMS verification is sent. Passwords must be at least 12 characters and no more than 72 UTF-8 bytes.</p>}
+      {error&&<p className="error">{error}</p>}<button className="primary"disabled={saving}>{saving?"Please wait...":mode==="register"?"Create account":"Sign in"}</button>
+      <button className="text" type="button"onClick={()=>switchMode(mode==="login"?"register":"login")}>{mode==="login"?"New here? Create an account":"Already registered? Sign in"}</button>
+    </form>
+  </main>;
+}
 
-  return (
-    <div className="app-shell">
-      <aside>
-        <div className="brand"><div className="mark">F</div><strong>Finova</strong></div>
-        <nav>
-          {navigation.map((item) => <button key={item} className={page === item ? "active" : ""} onClick={() => setPage(item)}>{item}</button>)}
-        </nav>
-        <button className="logout" onClick={logout}>Sign out</button>
-      </aside>
-      <main>
-        <header><div><p className="eyebrow">PERSONAL FINANCE</p><h1>{page}</h1></div>
-          <div className="actions">
-            {page === "Accounts" && <button className="primary" onClick={() => setModal("account")}>Add account</button>}
-            {page === "Transactions" && <>
-              <button className="secondary" onClick={exportTransactions}>Export CSV</button>
-              <button className="secondary" onClick={exportTransactionsJson}>Export JSON</button>
-              <button className="secondary" onClick={exportBackup}>Backup JSON</button>
-            </>}
-            {["Dashboard", "Transactions"].includes(page) && <button className="primary" onClick={() => setModal("transaction")}>Add transaction</button>}
-            {["Dashboard", "Transactions", "Accounts"].includes(page) && <button className="secondary" onClick={() => setModal("transfer")}>Transfer</button>}
-            {page === "Budgets" && <button className="primary" onClick={() => setModal("budget")}>Add budget</button>}
-            {page === "Recurring" && <button className="primary" onClick={() => setModal("recurring")}>Add recurring rule</button>}
-            {page === "Shared" && <button className="primary" onClick={() => setModal("shared")}>Add shared expense</button>}
-            {page === "Loans" && <button className="primary" onClick={() => setModal("loan")}>Add loan</button>}
-            {page === "Cards" && <button className="primary" onClick={() => setModal("card")}>Add card</button>}
-            {page === "Imports" && <label className="file-button">{importing ? "Importing..." : "Import statement"}<input type="file" accept=".csv,.xls,.xlsx,.pdf,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/pdf" disabled={importing} onChange={(event) => uploadStatement(event.target.files?.[0])} /></label>}
+function AccountSecurity(){
+  const [phoneNumber,setPhoneNumber]=useState("");const [currentPassword,setCurrentPassword]=useState("");
+  const [linkedPhoneNumber,setLinkedPhoneNumber]=useState<string|null>(null);const [phoneVerified,setPhoneVerified]=useState(false);
+  const [error,setError]=useState("");const [saving,setSaving]=useState(false);
+  const [passwordCurrent,setPasswordCurrent]=useState("");const [passwordNext,setPasswordNext]=useState("");const [passwordConfirm,setPasswordConfirm]=useState("");
+  const [passwordError,setPasswordError]=useState("");const [passwordNotice,setPasswordNotice]=useState("");const [passwordSaving,setPasswordSaving]=useState(false);
+  useEffect(()=>{
+    let active=true;
+    void api<{user:{phoneNumber:string|null;phoneVerified:boolean}}>("/api/v1/users/me")
+      .then(({user})=>{if(active){setLinkedPhoneNumber(user.phoneNumber);setPhoneVerified(user.phoneVerified)}})
+      .catch(cause=>{if(active)setError(cause instanceof Error?cause.message:"Could not load account security settings.")});
+    return()=>{active=false};
+  },[]);
+  const submit=async(event:React.FormEvent)=>{
+    event.preventDefault();if(saving)return;setSaving(true);setError("");
+    try{
+      const result=await api<{user:{phoneNumber:string;phoneVerified:boolean}}>("/api/v1/users/me/phone/link",{
+        method:"POST",body:JSON.stringify({phoneNumber,password:currentPassword})
+      });
+      setLinkedPhoneNumber(result.user.phoneNumber);setPhoneVerified(result.user.phoneVerified);
+      setPhoneNumber("");setCurrentPassword("");
+    }catch(cause){setError(cause instanceof Error?cause.message:"Could not save mobile number")}finally{setSaving(false)}
+  };
+  const changePassword=async(event:React.FormEvent)=>{
+    event.preventDefault();if(passwordSaving)return;setPasswordSaving(true);setPasswordError("");setPasswordNotice("");
+    if(passwordNext!==passwordConfirm){setPasswordError("The new passwords do not match.");setPasswordSaving(false);return}
+    try{
+      const result=await api<{token:string}>("/api/v1/users/me/password/change",{
+        method:"POST",body:JSON.stringify({currentPassword:passwordCurrent,newPassword:passwordNext})
+      });
+      setToken(result.token);setPasswordCurrent("");setPasswordNext("");setPasswordConfirm("");
+      setPasswordNotice("Password updated. Other signed-in sessions have been revoked.");
+    }catch(cause){setPasswordError(cause instanceof Error?cause.message:"Could not change password")}finally{setPasswordSaving(false)}
+  };
+  return <section className="panel account-security">
+    <div><p className="eyebrow">ACCOUNT SECURITY</p><h3>Mobile number</h3></div>
+    <p className="muted">{linkedPhoneNumber?`${phoneVerified?"Verified":"Unverified"} contact number: ${linkedPhoneNumber}`:"Add a contact number to this existing profile. Confirm your current password; this does not verify phone ownership or change your financial data."}</p>
+    {!linkedPhoneNumber&&<form onSubmit={submit}>
+      <label>Mobile number<input type="tel"inputMode="tel"autoComplete="tel"placeholder="+919876543210"value={phoneNumber}onChange={event=>setPhoneNumber(event.target.value)}required pattern="^\+[1-9]\d{7,14}$"/></label>
+      <label>Current password<input type="password"autoComplete="current-password"value={currentPassword}onChange={event=>setCurrentPassword(event.target.value)}required/></label>
+      {error&&<p className="error">{error}</p>}
+      <button className="primary"disabled={saving}>{saving?"Saving...":"Save mobile number"}</button>
+    </form>}
+    {linkedPhoneNumber&&error&&<p className="error">{error}</p>}
+    <div><p className="eyebrow">PASSWORD</p><h3>Change password</h3></div>
+    <p className="muted">Confirm your current password. Changing it signs out your other devices. Use at least 12 characters and no more than 72 UTF-8 bytes.</p>
+    <form onSubmit={changePassword}>
+      <label>Current password<input type="password"autoComplete="current-password"value={passwordCurrent}onChange={event=>setPasswordCurrent(event.target.value)}required maxLength={128}/></label>
+      <label>New password<input type="password"autoComplete="new-password"value={passwordNext}onChange={event=>setPasswordNext(event.target.value)}required minLength={12}maxLength={128}/></label>
+      <label>Confirm new password<input type="password"autoComplete="new-password"value={passwordConfirm}onChange={event=>setPasswordConfirm(event.target.value)}required minLength={12}maxLength={128}/></label>
+      {passwordError&&<p className="error">{passwordError}</p>}{passwordNotice&&<p className="muted"role="status">{passwordNotice}</p>}
+      <button className="primary"disabled={passwordSaving}>{passwordSaving?"Updating...":"Change password"}</button>
+    </form>
+  </section>;
+}
+
+function CategoryManagement({categories,onSaved}:{categories:Category[];onSaved:()=>void}){
+  const [name,setName]=useState("");
+  const [type,setType]=useState<"income"|"expense">("expense");
+  const [error,setError]=useState("");
+  const [saving,setSaving]=useState(false);
+  const submit=async(event:React.FormEvent)=>{
+    event.preventDefault();if(saving)return;setSaving(true);setError("");
+    try{
+      await api("/api/v1/categories",{method:"POST",body:JSON.stringify({name:name.trim(),categoryType:type})});
+      setName("");onSaved();
+    }catch(cause){setError(cause instanceof Error?cause.message:"Could not create category")}finally{setSaving(false)}
+  };
+  return <section className="panel category-management">
+    <div className="panel-head"><div><p className="eyebrow">TRANSACTION SETUP</p><h3>Categories</h3></div><span className="status-pill">{categories.length} available</span></div>
+    <form className="category-create"onSubmit={submit}>
+      <label>Category name<input value={name}onChange={event=>setName(event.target.value)}required maxLength={80}placeholder="e.g. Groceries"/></label>
+      <label>Type<select value={type}onChange={event=>setType(event.target.value as "income"|"expense")}><option value="expense">Expense</option><option value="income">Income</option></select></label>
+      <button className="primary"disabled={saving}>{saving?"Saving...":"Add category"}</button>
+    </form>
+    {error&&<p className="error">{error}</p>}
+    <div className="category-chips">{categories.map(category=><span className={`category-chip ${category.category_type}`}key={category.id}>{category.name}</span>)}</div>
+  </section>;
+}
+
+function Modal({mode,accounts,categories,onClose,onSaved}:{mode:"account"|"transaction"|"transfer"|"budget"|"credit-card"|"loan"|"recurring";accounts:Account[];categories:Category[];onClose:()=>void;onSaved:()=>void}){
+  const [name,setName]=useState("");const [accountType,setAccountType]=useState("bank");const [accountId,setAccountId]=useState((mode==="credit-card"?accounts.find(account=>account.account_type==="credit_card"):mode==="loan"?accounts.find(account=>account.account_type==="loan"):accounts[0])?.id??"");const [toAccountId,setToAccountId]=useState(accounts[1]?.id??"");
+  const [institutionName,setInstitutionName]=useState("");const [maskedAccountNumber,setMaskedAccountNumber]=useState("");const [ownershipConfirmed,setOwnershipConfirmed]=useState(false);
+  const [type,setType]=useState<"income"|"expense">("expense");const [categoryId,setCategoryId]=useState("");const [amount,setAmount]=useState("");const [description,setDescription]=useState("");
+  const [startDate,setStartDate]=useState(new Date().toISOString().slice(0,10));const [endDate,setEndDate]=useState(new Date(Date.now()+30*86400000).toISOString().slice(0,10));const [frequency,setFrequency]=useState("monthly");const [cardName,setCardName]=useState("");const [issuer,setIssuer]=useState("");const [creditLimit,setCreditLimit]=useState("");const [dueDay,setDueDay]=useState("");const [statementDay,setStatementDay]=useState("");const [lender,setLender]=useState("");const [loanType,setLoanType]=useState("personal");const [tenure,setTenure]=useState("");const [interestRate,setInterestRate]=useState("0");const [error,setError]=useState("");const [saving,setSaving]=useState(false);
+  const submit=async(event:React.FormEvent)=>{
+    event.preventDefault();if(saving)return;setSaving(true);setError("");
+    try{
+      if(mode==="account")await api("/api/v1/accounts",{method:"POST",body:JSON.stringify({name,accountType,institutionName:institutionName||undefined,maskedAccountNumber:maskedAccountNumber||undefined,linkMethod:"manual",ownershipConfirmed,currency:"INR",openingBalanceMinor:Math.round(Number(amount||"0")*100),openingDate:new Date().toISOString(),idempotencyKey:crypto.randomUUID()})});
+      if(mode==="transaction")await api("/api/v1/transactions",{method:"POST",body:JSON.stringify({transactionType:type,amountMinor:Math.round(Number(amount)*100),currency:"INR",accountId,categoryId:categoryId||undefined,description,transactionAt:new Date().toISOString(),idempotencyKey:crypto.randomUUID()})});
+      if(mode==="transfer")await api("/api/v1/transfers",{method:"POST",body:JSON.stringify({fromAccountId:accountId,toAccountId,amountMinor:Math.round(Number(amount)*100),currency:"INR",description,idempotencyKey:crypto.randomUUID()})});
+      if(mode==="budget")await api("/api/v1/budgets",{method:"POST",body:JSON.stringify({name,periodType:"monthly",startDate,endDate,totalLimitMinor:Math.round(Number(amount)*100),currency:"INR",categoryAllocations:[]})});
+      if(mode==="credit-card")await api("/api/v1/credit-cards",{method:"POST",body:JSON.stringify({accountId,cardName,issuer:issuer||undefined,creditLimitMinor:Math.round(Number(creditLimit)*100),statementDay:statementDay?Number(statementDay):undefined,dueDay:dueDay?Number(dueDay):undefined})});
+      if(mode==="loan")await api("/api/v1/loans",{method:"POST",body:JSON.stringify({accountId,lenderName:lender,loanType,originalPrincipalMinor:Math.round(Number(amount)*100),interestRate,startDate,tenureMonths:tenure?Number(tenure):undefined})});
+      if(mode==="recurring")await api("/api/v1/recurring-rules",{method:"POST",body:JSON.stringify({transactionType:type,amountMinor:Math.round(Number(amount)*100),currency:accounts.find(account=>account.id===accountId)?.currency??"INR",accountId,categoryId:categoryId||undefined,frequency,intervalValue:1,startDate})});
+      onSaved();
+    }catch(cause){setError(cause instanceof Error?cause.message:"Could not save.")}finally{setSaving(false)}
+  };
+  return <div className="modal-backdrop"><form className="modal" onSubmit={submit}>
+    <div className="modal-title"><div><p className="eyebrow">NEW ENTRY</p><h2>{mode==="account"?"Add account":mode==="transaction"?"Add transaction":mode==="transfer"?"Move money":mode==="budget"?"Create budget":mode==="credit-card"?"Set up a credit card":mode==="loan"?"Add a loan":"Schedule a recurring payment"}</h2></div><button type="button"className="icon-button"onClick={onClose}>×</button></div>
+    {mode==="account"&&<><label>Name<input value={name}onChange={event=>setName(event.target.value)}required/></label><label>Account type<select value={accountType}onChange={event=>setAccountType(event.target.value)}><option value="bank">Bank</option><option value="cash">Cash</option><option value="credit_card">Credit card</option><option value="loan">Loan</option><option value="investment">Investment</option></select></label><label>Financial institution (optional)<input value={institutionName}onChange={event=>setInstitutionName(event.target.value)}/></label><label>Masked account/card number (last 4 only)<input value={maskedAccountNumber}onChange={event=>setMaskedAccountNumber(event.target.value)}placeholder="••••1234"pattern="[xX*•· -]*[0-9]{4}"/></label><label className="consent-check"><input type="checkbox"checked={ownershipConfirmed}onChange={event=>setOwnershipConfirmed(event.target.checked)}/>I confirm I own or am authorized to track this account. This is a manual tracker, not a bank connection.</label><label>Opening balance (₹)<input type="number"step="0.01"value={amount}onChange={event=>setAmount(event.target.value)}/></label></>}
+    {mode==="transaction"&&<><label>Type<select value={type}onChange={event=>setType(event.target.value as "income"|"expense")}><option value="expense">Expense</option><option value="income">Income</option></select></label><label>Account<select value={accountId}onChange={event=>setAccountId(event.target.value)}>{accounts.map(account=><option key={account.id}value={account.id}>{account.name}</option>)}</select></label><label>Category<select value={categoryId}onChange={event=>setCategoryId(event.target.value)}><option value="">Uncategorized</option>{categories.filter(category=>category.category_type===type).map(category=><option key={category.id}value={category.id}>{category.name}</option>)}</select></label><label>Amount (₹)<input type="number"min="0.01"step="0.01"value={amount}onChange={event=>setAmount(event.target.value)}required/></label><label>Description<input value={description}onChange={event=>setDescription(event.target.value)}/></label></>}
+    {mode==="transfer"&&<><label>From<select value={accountId}onChange={event=>setAccountId(event.target.value)}>{accounts.map(account=><option key={account.id}value={account.id}>{account.name}</option>)}</select></label><label>To<select value={toAccountId}onChange={event=>setToAccountId(event.target.value)}>{accounts.filter(account=>account.id!==accountId).map(account=><option key={account.id}value={account.id}>{account.name}</option>)}</select></label><label>Amount (₹)<input type="number"min="0.01"step="0.01"value={amount}onChange={event=>setAmount(event.target.value)}required/></label><label>Description<input value={description}onChange={event=>setDescription(event.target.value)}/></label></>}
+    {mode==="budget"&&<><label>Budget name<input value={name}onChange={event=>setName(event.target.value)}required/></label><label>Limit (₹)<input type="number"min="0.01"step="0.01"value={amount}onChange={event=>setAmount(event.target.value)}required/></label><label>Start date<input type="date"value={startDate}onChange={event=>setStartDate(event.target.value)}required/></label><label>End date<input type="date"value={endDate}onChange={event=>setEndDate(event.target.value)}required/></label></>}
+    {mode==="credit-card"&&<><label>Linked credit-card account<select value={accountId}onChange={event=>setAccountId(event.target.value)}required>{accounts.filter(account=>account.account_type==="credit_card").map(account=><option key={account.id}value={account.id}>{account.name}</option>)}</select></label><label>Card name<input value={cardName}onChange={event=>setCardName(event.target.value)}required maxLength={100}/></label><label>Issuer (optional)<input value={issuer}onChange={event=>setIssuer(event.target.value)}/></label><label>Credit limit (₹)<input type="number"min="0"step="0.01"value={creditLimit}onChange={event=>setCreditLimit(event.target.value)}required/></label><label>Statement day (1–31)<input type="number"min="1"max="31"value={statementDay}onChange={event=>setStatementDay(event.target.value)}/></label><label>Due day (1–31)<input type="number"min="1"max="31"value={dueDay}onChange={event=>setDueDay(event.target.value)}/></label></>}
+    {mode==="loan"&&<><label>Linked loan account<select value={accountId}onChange={event=>setAccountId(event.target.value)}required>{accounts.filter(account=>account.account_type==="loan").map(account=><option key={account.id}value={account.id}>{account.name}</option>)}</select></label><label>Lender<input value={lender}onChange={event=>setLender(event.target.value)}required maxLength={100}/></label><label>Loan type<select value={loanType}onChange={event=>setLoanType(event.target.value)}><option value="personal">Personal</option><option value="home">Home</option><option value="vehicle">Vehicle</option><option value="education">Education</option><option value="other">Other</option></select></label><label>Principal (₹)<input type="number"min="0.01"step="0.01"value={amount}onChange={event=>setAmount(event.target.value)}required/></label><label>Start date<input type="date"value={startDate}onChange={event=>setStartDate(event.target.value)}required/></label><label>Interest rate (%)<input type="number"min="0"step="0.01"value={interestRate}onChange={event=>setInterestRate(event.target.value)}/></label><label>Tenure (months)<input type="number"min="1"value={tenure}onChange={event=>setTenure(event.target.value)}/></label></>}
+    {mode==="recurring"&&<><label>Type<select value={type}onChange={event=>setType(event.target.value as "income"|"expense")}><option value="expense">Expense</option><option value="income">Income</option></select></label><label>Account<select value={accountId}onChange={event=>setAccountId(event.target.value)}required>{accounts.map(account=><option key={account.id}value={account.id}>{account.name}</option>)}</select></label><label>Category<select value={categoryId}onChange={event=>setCategoryId(event.target.value)}><option value="">Uncategorized</option>{categories.filter(category=>category.category_type===type).map(category=><option key={category.id}value={category.id}>{category.name}</option>)}</select></label><label>Amount (₹)<input type="number"min="0.01"step="0.01"value={amount}onChange={event=>setAmount(event.target.value)}required/></label><label>Frequency<select value={frequency}onChange={event=>setFrequency(event.target.value)}><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label><label>Start date<input type="date"value={startDate}onChange={event=>setStartDate(event.target.value)}required/></label></>}
+    {error&&<p className="error">{error}</p>}<div className="modal-actions"><button type="button"className="secondary"onClick={onClose}disabled={saving}>Cancel</button><button className="primary"disabled={saving}>{saving?"Saving...":"Save"}</button></div>
+  </form></div>;
+}
+
+function App(){
+  const [token,setAuthToken]=useState(getToken());const [authNotice,setAuthNotice]=useState("");const [page,setPage]=useState("Overview");const [accounts,setAccounts]=useState<Account[]>([]);const [transactions,setTransactions]=useState<Transaction[]>([]);const [categories,setCategories]=useState<Category[]>([]);const [budgets,setBudgets]=useState<Budget[]>([]);const [creditCards,setCreditCards]=useState<CreditCard[]>([]);const [loans,setLoans]=useState<Loan[]>([]);const [installments,setInstallments]=useState<Installment[]>([]);const [recurringRules,setRecurringRules]=useState<RecurringRule[]>([]);const [insights,setInsights]=useState<Insight[]>([]);const [reminders,setReminders]=useState<Reminder[]>([]);
+  const [reportFrom,setReportFrom]=useState(initialReportStart);const [reportTo,setReportTo]=useState(initialReportEnd);
+  const [summary,setSummary]=useState({incomeMinor:0,expenseMinor:0,assetsMinor:0,liabilitiesMinor:0,netWorthMinor:0,currency:"INR"});const [categorySpending,setCategorySpending]=useState<Array<{category_name:string;amount_minor:number;currency:string;transaction_count:number}>>([]);const [trends,setTrends]=useState<Trend[]>([]);const [dailySpend,setDailySpend]=useState<DailySpend[]>([]);
+  const [selectedCategory,setSelectedCategory]=useState<string|null>(null);const [transactionSearch,setTransactionSearch]=useState("");const [transactionTypeFilter,setTransactionTypeFilter]=useState<"all"|"income"|"expense">("all");const [transactionAccountFilter,setTransactionAccountFilter]=useState("");const [transactionCategoryFilter,setTransactionCategoryFilter]=useState("");const [transactionDateFrom,setTransactionDateFrom]=useState("");const [transactionDateTo,setTransactionDateTo]=useState("");const [transactionSort,setTransactionSort]=useState<"newest"|"oldest"|"largest">("newest");const [transactionVisibleLimit,setTransactionVisibleLimit]=useState(30);const [accountSearch,setAccountSearch]=useState("");const [accountTypeFilter,setAccountTypeFilter]=useState("all");
+  const [selectedTransaction,setSelectedTransaction]=useState<Transaction|null>(null);const [sidebarCollapsed,setSidebarCollapsed]=useState(false);
+  const [theme,setTheme]=useState<"light"|"dark">(()=>window.localStorage.getItem("finova-theme")==="dark"?"dark":"light");
+  const [modal,setModal]=useState<"account"|"transaction"|"transfer"|"budget"|"credit-card"|"loan"|"recurring"|null>(null);const [error,setError]=useState("");const [loading,setLoading]=useState(true);
+  useEffect(()=>{
+    document.documentElement.dataset.theme=theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content",theme==="dark"?"#0b1220":"#f4f7fb");
+    window.localStorage.setItem("finova-theme",theme);
+  },[theme]);
+  useEffect(()=>{
+    const expireSession=()=>setAuthToken(null);
+    window.addEventListener("finova:session-expired",expireSession);
+    return()=>window.removeEventListener("finova:session-expired",expireSession);
+  },[]);
+  const refresh=useCallback(async()=>{
+    try{
+      const reportQuery=new URLSearchParams({from:reportFrom,to:reportTo}).toString();
+      const [accountData,summaryData,transactionData,categoryData,budgetData,spendingData,insightData,reminderData,trendData,cardData,loanData,installmentData,recurringData]=await Promise.all([
+        api<{items:Array<Omit<Account,"balanceMinor">>}>("/api/v1/accounts"),api<typeof summary>(`/api/v1/reports/summary?${reportQuery}`),api<{items:Transaction[]}>("/api/v1/transactions?limit=500"),api<{items:Category[]}>("/api/v1/categories"),api<{items:Budget[]}>("/api/v1/budgets"),api<{items:Array<{category_name:string;amount_minor:number;currency:string;transaction_count:number}>}>(`/api/v1/reports/categories?${reportQuery}`),api<{items:Insight[]}>("/api/v1/reports/insights"),api<{items:Reminder[]}>("/api/v1/reminders/upcoming"),api<{currency:string;items:Trend[];dailyItems:DailySpend[]}>("/api/v1/reports/trends?months=12"),api<{items:CreditCard[]}>("/api/v1/credit-cards"),api<{items:Loan[]}>("/api/v1/loans"),api<{items:Installment[]}>("/api/v1/installments"),api<{items:RecurringRule[]}>("/api/v1/recurring-rules")
+      ]);
+      const accountsWithBalances=await Promise.all(accountData.items.map(async account=>{
+        const balance=await api<{balanceMinor:number}>(`/api/v1/accounts/${account.id}/balance`);
+        return {...account,balanceMinor:balance.balanceMinor};
+      }));
+      setAccounts(accountsWithBalances);setSummary(summaryData);setTransactions(transactionData.items);setCategories(categoryData.items);setBudgets(budgetData.items);setCreditCards(cardData.items);setLoans(loanData.items);setInstallments(installmentData.items);setRecurringRules(recurringData.items);setCategorySpending(spendingData.items);setInsights(insightData.items);setReminders(reminderData.items);setTrends(trendData.items);setDailySpend(trendData.dailyItems);setError("");
+    }catch(cause){setError(cause instanceof Error?cause.message:"Could not load your financial data.")}finally{setLoading(false)}
+  },[reportFrom,reportTo]);
+  useEffect(()=>{
+    if(!token)return;
+    void refresh();
+    const refreshWhenVisible=()=>{if(document.visibilityState==="visible")void refresh()};
+    const interval=window.setInterval(refreshWhenVisible,30_000);
+    window.addEventListener("focus",refreshWhenVisible);
+    document.addEventListener("visibilitychange",refreshWhenVisible);
+    return ()=>{
+      window.clearInterval(interval);
+      window.removeEventListener("focus",refreshWhenVisible);
+      document.removeEventListener("visibilitychange",refreshWhenVisible);
+    };
+  },[token,refresh]);
+  if(!token)return <Login onLogin={setAuthToken}notice={authNotice}/>;
+  const logout=async()=>{
+    try{
+      await api("/api/v1/auth/logout",{method:"POST"});
+      setAuthNotice("");
+    }catch(cause){
+      setAuthNotice(cause instanceof Error?`Signed out on this tab, but server session revocation failed: ${cause.message}`:"Signed out on this tab, but server session revocation failed.");
+    }finally{
+      setToken(null);setAuthToken(null);
+    }
+  };
+  const nav=["Overview","Accounts","Transactions","Budgets","Reports","Imports","More"];
+  const availableBalanceMinor=getAvailableBalanceMinor(accounts,summary.currency);
+  const allSpendingItems=categorySpending
+    .filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase())
+    .sort((left,right)=>right.amount_minor-left.amount_minor);
+  const categorizedSpendMinor=allSpendingItems.reduce((total,item)=>total+item.amount_minor,0);
+  const spendingColors=["#55c5a1","#8da7ff","#ff737d","#f0b45a","#b87aff","#51a0e8","#ef6db4","#7ad19b"];
+  const trackedAccounts=accounts.filter(account=>account.currency.toUpperCase()===summary.currency.toUpperCase());
+  const accountDistribution=trackedAccounts.filter(account=>(account.account_type==="bank"||account.account_type==="cash")&&account.balanceMinor>0);
+  const creditCardOutstanding=trackedAccounts.filter(account=>account.account_type==="credit_card").reduce((total,account)=>total+Math.max(0,account.balanceMinor),0);
+  const totalCardLimit=creditCards.filter(card=>card.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((total,card)=>total+card.credit_limit_minor,0);
+  const cardUtilization=totalCardLimit?Math.min(100,Math.round(creditCardOutstanding/totalCardLimit*100)):0;
+  const currentCurrencyLoans=loans.filter(loan=>accounts.find(account=>account.id===loan.account_id)?.currency.toUpperCase()===summary.currency.toUpperCase());
+  const totalLoanOutstanding=currentCurrencyLoans.reduce((total,loan)=>total+Math.max(0,accounts.find(account=>account.id===loan.account_id)?.balanceMinor??0),0);
+  const currentCurrencyReminders=reminders.filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase());
+  const currentCurrencyBudgets=budgets.filter(budget=>budget.currency.toUpperCase()===summary.currency.toUpperCase());
+  const totalBudgetPlan=currentCurrencyBudgets.reduce((total,budget)=>total+budget.total_limit_minor,0);
+  const totalBudgetSpent=currentCurrencyBudgets.reduce((total,budget)=>total+budget.spent_minor,0);
+  const currentIncomeSources=transactions.filter(item=>item.transaction_type==="income"&&item.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((sources,item)=>{const label=item.category_name||"Uncategorized";sources.set(label,(sources.get(label)??0)+item.amount_minor);return sources},new Map<string,number>());
+  const visibleTransactions=selectedCategory
+    ?transactions.filter(item=>item.category_name===selectedCategory)
+    :transactions;
+  const filteredTransactions=visibleTransactions.filter(item=>
+    (transactionTypeFilter==="all"||item.transaction_type===transactionTypeFilter)&&
+    (!transactionAccountFilter||item.account_name===transactionAccountFilter)&&
+    (!transactionCategoryFilter||item.category_name===transactionCategoryFilter)&&
+    (!transactionDateFrom||item.transaction_at.slice(0,10)>=transactionDateFrom)&&
+    (!transactionDateTo||item.transaction_at.slice(0,10)<=transactionDateTo)&&
+    (!transactionSearch||`${item.description??""} ${item.category_name??""} ${item.account_name}`.toLowerCase().includes(transactionSearch.trim().toLowerCase()))
+  ).sort((left,right)=>transactionSort==="oldest"?Date.parse(left.transaction_at)-Date.parse(right.transaction_at):transactionSort==="largest"?right.amount_minor-left.amount_minor:Date.parse(right.transaction_at)-Date.parse(left.transaction_at));
+  const filteredTransactionPage=filteredTransactions.slice(0,transactionVisibleLimit);
+  const loadedIncomeMinor=filteredTransactions.filter(item=>item.transaction_type==="income").reduce((total,item)=>total+item.amount_minor,0);
+  const loadedExpenseMinor=filteredTransactions.filter(item=>item.transaction_type==="expense").reduce((total,item)=>total+item.amount_minor,0);
+  const visibleAccounts=accounts.filter(account=>
+    (accountTypeFilter==="all"||account.account_type===accountTypeFilter)&&
+    (!accountSearch||`${account.name} ${account.institution_name??""} ${account.account_type}`.toLowerCase().includes(accountSearch.trim().toLowerCase()))
+  );
+  const periodBudgets=budgets.filter(budget=>budget.currency.toUpperCase()===summary.currency.toUpperCase()&&budget.start_date<=reportTo&&budget.end_date>=reportFrom);
+  const budgetLimitMinor=periodBudgets.reduce((total,budget)=>total+budget.total_limit_minor,0);
+  const budgetSpentMinor=periodBudgets.reduce((total,budget)=>total+budget.spent_minor,0);
+  const budgetRemainingMinor=budgetLimitMinor-budgetSpentMinor;
+  const monthlySurplusMinor=summary.incomeMinor-summary.expenseMinor;
+  const savingsRate=summary.incomeMinor?Math.round(monthlySurplusMinor/summary.incomeMinor*100):0;
+  const cashflowScale=Math.max(summary.incomeMinor,summary.expenseMinor,1);
+  return <div className={`app-shell${sidebarCollapsed?" sidebar-collapsed":""}`}>
+    <aside><div className="brand"><div className="brand-mark"><span/></div><strong>Finova</strong></div><button className="sidebar-toggle"onClick={()=>setSidebarCollapsed(value=>!value)}aria-label={sidebarCollapsed?"Expand navigation":"Collapse navigation"}title={sidebarCollapsed?"Expand navigation":"Collapse navigation"}><span>{sidebarCollapsed?"»":"«"}</span><small>Collapse</small></button><nav>{nav.map(item=><button key={item}className={page===item?"active":""}onClick={()=>setPage(item)}aria-current={page===item?"page":undefined}><i>{item==="Overview"?"⌂":item==="Accounts"?"◫":item==="Transactions"?"↔":item==="Budgets"?"◔":item==="Reports"?"▥":item==="Imports"?"⇧":"••"}</i><span>{item}</span></button>)}</nav><button className="logout"onClick={logout}>Sign out</button></aside>
+    <main>
+      <header><div className="page-heading"><p className="eyebrow">FINOVA <span>/</span> {page.toUpperCase()}</p><h1>{page==="Overview"?"Your money":page}</h1><p className="page-subtitle">{page==="Overview"?"A clear view of your finances, all in one place.":page==="Transactions"?"Search and review activity across your accounts.":page==="Accounts"?"Your linked and manually tracked accounts.":page==="Budgets"?"Stay on top of planned and actual spending.":page==="Reports"?"Explore your income and spending over time.":page==="Imports"?"Import supported Axio expense CSV statements locally.":page==="Income"?"Review actual income posted to your accounts.":page==="Cards"?"Track card limits, utilization and ledger balances.":page==="Loans"?"Review tracked loan balances and scheduled installments.":page==="Bills"?"See recurring rules and upcoming scheduled payments.":page==="Insights"?"Data-backed signals from posted activity and budgets.":"Preferences, account security and financial tools."}</p></div><div className="header-actions">{page==="Accounts"&&<button className="primary"onClick={()=>setModal("account")}>Add account</button>}{page==="Transactions"&&<button className="primary"onClick={()=>setModal("transaction")}>Add transaction</button>}{page==="Income"&&<button className="primary"onClick={()=>setModal("transaction")}>Add income</button>}{page==="Cards"&&accounts.some(account=>account.account_type==="credit_card")&&<button className="primary"onClick={()=>setModal("credit-card")}>Set up card</button>}{page==="Loans"&&accounts.some(account=>account.account_type==="loan")&&<button className="primary"onClick={()=>setModal("loan")}>Add loan</button>}{page==="Bills"&&accounts.length>0&&<button className="primary"onClick={()=>setModal("recurring")}>Add recurring rule</button>}{page==="Overview"&&<button className="primary"onClick={()=>setModal("transaction")}>+ Add transaction</button>}{accounts.length>1&&<button className="secondary"onClick={()=>setModal("transfer")}>Transfer</button>}<button className="profile-button"onClick={()=>setPage("More")}aria-label="Open settings" title="Open settings">F</button></div></header>
+      {error&&<p className="error">{error}</p>}
+      {loading&&<section className="skeleton-grid"aria-label="Loading your financial overview"><div className="skeleton skeleton-hero"/><div className="skeleton skeleton-panel"/><div className="skeleton skeleton-panel"/></section>}
+      {!loading&&page==="Overview"&&<>
+        <section className="overview-grid">
+          <article className="hero-card">
+            <div className="hero-head"><span>Financial position</span><small>Updated with your latest activity</small></div>
+            <div className="balance-display"><span>AVAILABLE BALANCE</span><b>{money(availableBalanceMinor,summary.currency)}</b><small>Across {accounts.filter(account=>(account.account_type==="bank"||account.account_type==="cash")&&account.currency.toUpperCase()===summary.currency.toUpperCase()).length} tracked bank and cash accounts</small></div>
+            <div className="hero-metrics"><div><i className="signal green"/><span>Total assets</span><b>{money(summary.assetsMinor,summary.currency)}</b></div><div><i className="signal red"/><span>Total liabilities</span><b>{money(summary.liabilitiesMinor,summary.currency)}</b></div><div className="net-worth-metric"><span>Net worth</span><b>{money(summary.netWorthMinor,summary.currency)}</b></div></div>
+          </article>
+          <div className="overview-side">
+            <div className="summary-column"><article className="summary-card income-summary"><div className="summary-icon income">↓</div><span>Income · selected period</span><b>{money(summary.incomeMinor,summary.currency)}</b></article><article className="summary-card expense-summary"><div className="summary-icon expense">↑</div><span>Expenses · selected period</span><b>{money(summary.expenseMinor,summary.currency)}</b></article></div>
+            <article className="panel cashflow-panel"><div className="panel-head"><div><p className="eyebrow">CASH FLOW · SELECTED PERIOD</p><h3>Income vs. expenses</h3></div><span className={`cashflow-badge ${monthlySurplusMinor>=0?"positive":"negative"}`}>{monthlySurplusMinor>=0?"Surplus":"Deficit"}</span></div><div className="cashflow-surplus"><span>Net cash flow</span><b className={monthlySurplusMinor>=0?"positive":"negative"}>{money(monthlySurplusMinor,summary.currency)}</b></div><div className="cashflow-bars"><div><span>Income</span><div className="cashflow-track"><i className="income-fill"style={{width:`${Math.max(summary.incomeMinor?3:0,summary.incomeMinor/cashflowScale*100)}%`}}/></div><b>{money(summary.incomeMinor,summary.currency)}</b></div><div><span>Expenses</span><div className="cashflow-track"><i className="expense-fill"style={{width:`${Math.max(summary.expenseMinor?3:0,summary.expenseMinor/cashflowScale*100)}%`}}/></div><b>{money(summary.expenseMinor,summary.currency)}</b></div></div><div className="savings-rate"><span>Savings rate</span><b>{summary.incomeMinor?`${savingsRate}%`:"—"}</b><div className="savings-track"><i style={{width:`${Math.max(0,Math.min(100,savingsRate))}%`}}/></div></div></article>
           </div>
-        </header>
-        {loadError && <p className="error" role="alert">{loadError} <button className="text" onClick={() => refresh().catch((cause) => setLoadError(cause instanceof Error ? cause.message : "Could not reload account data."))}>Retry</button></p>}
-
-        {(page === "Dashboard" || page === "Reports") && (
-          <>
-            {page === "Reports" && <>
-              <form className="card report-filters" onSubmit={(event) => event.preventDefault()}>
-                <label>From<input type="date" value={reportFilters.from} onChange={(event) => setReportFilters({ ...reportFilters, from: event.target.value })} /></label>
-                <label>To<input type="date" value={reportFilters.to} onChange={(event) => setReportFilters({ ...reportFilters, to: event.target.value })} /></label>
-                <button className="text" type="button" onClick={() => setReportFilters({ from: "", to: "" })}>Clear dates</button>
-                <p className="muted">Income and expenses use the selected period. Net worth shows current balances.</p>
-              </form>
-              {reportError && <p className="error" role="alert">{reportError}</p>}
-            </>}
-            <section className="metrics">
-              <article className="metric green"><span>Net worth</span><strong>{money(displayedSummary.netWorthMinor)}</strong></article>
-              <article className="metric"><span>Total assets</span><strong>{money(displayedSummary.assetsMinor)}</strong></article>
-              <article className="metric"><span>Liabilities</span><strong>{money(displayedSummary.liabilitiesMinor)}</strong></article>
-              <article className="metric"><span>Net cash flow</span><strong>{money(displayedSummary.incomeMinor - displayedSummary.expenseMinor)}</strong></article>
-            </section>
-            <section className="grid">
-              <article className="card">
-                <h3>Income and expenses</h3>
-                <div className="bars">
-                  <div><span>Income</span><b>{money(displayedSummary.incomeMinor)}</b></div>
-                  <div className="bar"><i style={{ width: `${Math.min(100, displayedSummary.incomeMinor / Math.max(displayedSummary.incomeMinor, displayedSummary.expenseMinor, 1) * 100)}%` }} /></div>
-                  <div><span>Expenses</span><b>{money(displayedSummary.expenseMinor)}</b></div>
-                  <div className="bar expense"><i style={{ width: `${Math.min(100, displayedSummary.expenseMinor / Math.max(displayedSummary.incomeMinor, displayedSummary.expenseMinor, 1) * 100)}%` }} /></div>
-                </div>
-              </article>
-              <article className="card"><h3>Recent activity</h3>{transactions.slice(0, 5).map((item) => <div className="list-row" key={item.id}><span>{item.description ?? item.transaction_type}</span><b className={item.transaction_type === "income" ? "income" : ""}>{item.transaction_type === "expense" ? "-" : "+"}{money(item.amount_minor, item.currency)}</b></div>)}{transactions.length === 0 && <p className="muted">No transactions yet.</p>}</article>
-            </section>
-            {page === "Reports" && insights && <section className="card insights-panel">
-              <h3>Financial insights</h3>
-              <div className="grid insight-grid">
-                <article><span>Savings rate</span><strong>{insights.savingsRate}%</strong></article>
-                <article><span>Expense change</span><strong>{insights.expenseChangePercent > 0 ? "+" : ""}{insights.expenseChangePercent}%</strong></article>
-                <article><span>Top category</span><strong>{insights.topCategory?.categoryName ?? "No expenses"}</strong></article>
-                <article><span>Largest expense</span><strong>{insights.largestExpense ? money(insights.largestExpense.amountMinor, insights.largestExpense.currency) : "None"}</strong></article>
-              </div>
-              {insights.alerts.map((alert) => <p className="insight-alert" key={alert.code}><b>{alert.title}</b><span>{alert.message}</span></p>)}
-              {insights.alerts.length === 0 && <p className="muted">No unusual spending or budget alerts for this period.</p>}
-            </section>}
-            {page === "Dashboard" && <section className="card upcoming-reminders">
-              <h3>Upcoming payments</h3>
-              {reminders.slice(0, 5).map((reminder) => <div className="list-row" key={reminder.key}>
-                <span>{reminder.title}<small className="muted">{reminder.dueDate}{reminder.status === "snoozed" ? " · snoozed" : ""}</small></span>
-                <b>{money(reminder.amountMinor, reminder.currency)}</b>
-              </div>)}
-              {reminders.length === 0 && <p className="muted">No upcoming bills or EMI reminders.</p>}
-            </section>}
-            {page === "Reports" && <section className="card report-categories">
-              <h3>Expenses by category</h3>
-              {categorySpending.map((item) => {
-                const currencyTotal = Math.max(1, maxSpendingByCurrency[item.currency] ?? 0);
-                const width = Math.min(100, item.amount_minor / currencyTotal * 100);
-                return <div key={`${item.currency}-${item.category_id ?? "uncategorized"}`} className="category-report-row">
-                  <div className="budget-values"><span>{item.category_name} <small className="muted">· {item.transaction_count}</small></span><b>{money(item.amount_minor, item.currency)}</b></div>
-                  <div className="bar expense"><i style={{ width: `${width}%` }} /></div>
-                </div>;
-              })}
-              {categorySpending.length === 0 && <p className="muted">No posted expenses in this period.</p>}
-            </section>}
-            {page === "Reports" && <section className="card report-cashflow">
-              <h3>Daily cash flow</h3>
-              <div className="table">
-                <table><thead><tr><th>Date</th><th>Currency</th><th className="right">Income</th><th className="right">Expenses</th><th className="right">Net</th></tr></thead>
-                  <tbody>{cashFlow.slice(0, 30).map((item) => <tr key={`${item.date}-${item.currency}`}>
-                    <td>{item.date}</td>
-                    <td>{item.currency}</td>
-                    <td className="right">{money(item.income_minor, item.currency)}</td>
-                    <td className="right">{money(item.expense_minor, item.currency)}</td>
-                    <td className="right">{money(item.net_minor, item.currency)}</td>
-                  </tr>)}</tbody>
-                </table>
-              </div>
-              {cashFlow.length === 0 && <p className="muted">No posted income or expenses in this period.</p>}
-            </section>}
-          </>
-        )}
-
-        {page === "Accounts" && <section className="cards">{accounts.map((account) => <article className="card account-card" key={account.id}><p>{account.account_type.replace("_", " ")}</p><h3>{account.name}</h3><Balance accountId={account.id} currency={account.currency} /></article>)}{accounts.length === 0 && <article className="card"><p>No accounts yet.</p></article>}</section>}
-        {page === "Transactions" && <>
-          <form className="card transaction-filters" onSubmit={applyTransactionFilters}>
-            <label>Search<input value={transactionFilters.search} onChange={(event) => setTransactionFilters({ ...transactionFilters, search: event.target.value })} placeholder="Description, payee, account, or amount" /></label>
-            <label>Type<select value={transactionFilters.transactionType} onChange={(event) => setTransactionFilters({ ...transactionFilters, transactionType: event.target.value })}><option value="">All types</option><option value="income">Income</option><option value="expense">Expense</option><option value="transfer">Transfer</option></select></label>
-            <label>Account<select value={transactionFilters.accountId} onChange={(event) => setTransactionFilters({ ...transactionFilters, accountId: event.target.value })}><option value="">All accounts</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-            <label>From<input type="date" value={transactionFilters.from} onChange={(event) => setTransactionFilters({ ...transactionFilters, from: event.target.value })} /></label>
-            <label>To<input type="date" value={transactionFilters.to} onChange={(event) => setTransactionFilters({ ...transactionFilters, to: event.target.value })} /></label>
-            <label>Sort<select value={transactionFilters.sort} onChange={(event) => setTransactionFilters({ ...transactionFilters, sort: event.target.value })}><option value="newest">Newest</option><option value="oldest">Oldest</option><option value="highest">Highest amount</option><option value="lowest">Lowest amount</option></select></label>
-            <div className="filter-actions"><button className="primary" type="submit">Apply filters</button><button className="text" type="button" onClick={clearTransactionFilters}>Clear</button></div>
-          </form>
-          {transactionError && <p className="error" role="alert">{transactionError}</p>}
-          {exportError && <p className="error" role="alert">{exportError}</p>}
-          <section className="card table">
-            <table><thead><tr><th>Description</th><th>Type</th><th>Account</th><th>Category / payee</th><th>Date</th><th>Status</th><th className="right">Amount</th><th>Action</th></tr></thead>
-              <tbody>{transactions.map((item) => <tr key={item.id}>
-                <td>{item.description ?? "Transaction"}<small className="muted">{item.source_type.replaceAll("_", " ")}</small></td>
-                <td>{item.transaction_type}</td>
-                <td>{item.account_name}</td>
-                <td>{item.category_name ?? item.payee_name ?? "—"}</td>
-                <td>{new Date(item.transaction_at).toLocaleDateString("en-IN")}</td>
-                <td>{item.status}</td>
-                <td className="right"><b>{money(item.amount_minor, item.currency)}</b></td>
-                <td className="row-actions">
-                  {(item.status === "posted" || item.status === "pending") && <button className="text" onClick={() => setEditingTransaction(item)}>Edit details</button>}
-                  {item.status === "posted" && <button className="text" onClick={() => reverseTransaction(item.id)}>Reverse</button>}
-                </td>
-              </tr>)}</tbody>
-            </table>
-            {transactions.length === 0 && <p className="muted">No transactions match these filters.</p>}
-          </section>
-        </>}
-        {page === "Budgets" && <section className="cards">
-          {budgets.map((budget) => <BudgetCard key={budget.id} budget={budget}
-            onEdit={() => setEditingBudget(budget)}
-            onArchive={() => archiveBudget(budget.id)} />)}
-          {budgets.length === 0 && <article className="card"><p>No budgets yet.</p></article>}
-        </section>}
-        {page === "Recurring" && <section className="card">
-          <p className="muted">Recurring occurrences are posted only after confirmation. Confirming advances the next due date.</p>
-          {recurringRules.length === 0 && <p>No recurring rules yet.</p>}
-          {recurringRules.map((rule) => {
-            const account = accounts.find((item) => item.id === rule.account_id);
-            return <div className="list-row" key={rule.id}>
-              <span>{rule.transaction_type} · {money(rule.amount_minor, rule.currency)}
-                <small className="muted">{rule.frequency} (every {rule.interval_value}) · next {rule.next_occurrence} · {account?.name ?? "Account"}</small>
-              </span>
-              <div className="row-actions">
-                <button className="text" onClick={() => confirmRecurringRule(rule.id)}>Confirm occurrence</button>
-                <button className="text" onClick={() => archiveRecurringRule(rule.id)}>Archive</button>
-              </div>
-            </div>;
-          })}
-        </section>}
-        {page === "Reminders" && <section className="card reminders-page">
-          <h3>Upcoming bills and payments</h3>
-          <p className="muted">Reminders cover recurring rules, loan installments and credit-card bills for the next 90 days.</p>
-          {reminders.map((reminder) => {
-            const snoozeDate = new Date(`${reminder.dueDate}T00:00:00.000Z`);
-            snoozeDate.setUTCDate(snoozeDate.getUTCDate() + 7);
-            const snoozeUntil = snoozeDate.toISOString().slice(0, 10);
-            return <div className="list-row reminder-row" key={reminder.key}>
-              <span>{reminder.title}<small className="muted">{reminder.sourceType.replace("_", " ")} · due {reminder.dueDate}{reminder.status === "snoozed" ? ` · snoozed until ${reminder.snoozeUntil}` : ""}</small></span>
-              <b>{money(reminder.amountMinor, reminder.currency)}</b>
-              <div className="reminder-actions">
-                <button className="text" onClick={() => setReminderState(reminder, "snoozed", snoozeUntil)}>Snooze 7 days</button>
-                <button className="text" onClick={() => setReminderState(reminder, "completed")}>Mark paid</button>
-                <button className="text" onClick={() => setReminderState(reminder, "dismissed")}>Dismiss</button>
-              </div>
-            </div>;
-          })}
-          {reminders.length === 0 && <p className="muted">No upcoming reminders.</p>}
-        </section>}
-        {page === "Shared" && <section className="cards">
-          {sharedExpenses.map((expense) => <article className="card account-card" key={expense.id}>
-            <p>{expense.expense_date} · {expense.status}</p>
-            <h3>{expense.title}</h3>
-            <div className="budget-values"><span>Total</span><b>{money(expense.amount_minor,expense.currency)}</b></div>
-            {expense.participants.map((participant) => {
-              const remaining = participant.share_minor-participant.paid_minor;
-              return <div className="list-row" key={participant.id}>
-                <span>{participant.participant_name}<small className="muted">{money(participant.paid_minor,expense.currency)} paid · {participant.status}</small></span>
-                {participant.status !== "paid" && <button className="text" onClick={() => settleSharedParticipant(expense,participant.participant_name,remaining)}>Settle {money(remaining,expense.currency)}</button>}
-              </div>;
-            })}
-          </article>)}
-          {sharedExpenses.length === 0 && <article className="card"><p>No shared expenses yet.</p></article>}
-        </section>}
-        {page === "Subscriptions" && <section className="card">
-          <h3>Detected subscriptions</h3>
-          <p className="muted">Recurring expenses are detected from repeated merchant payments with a roughly monthly cadence.</p>
-          {subscriptions.map((subscription)=><div className="list-row" key={`${subscription.name}-${subscription.currency}`}>
-            <span>{subscription.name}<small className="muted">{subscription.categoryName} · every {subscription.cadenceDays} days · last paid {subscription.lastPaidDate}</small></span>
-            <span><b>{money(subscription.averageAmountMinor,subscription.currency)}</b><small className="muted">Next around {subscription.nextExpectedDate}</small></span>
-          </div>)}
-          {subscriptions.length===0 && <p className="muted">No repeated monthly subscriptions detected yet.</p>}
-        </section>}
-        {page === "Loans" && <>
-          {loanError && <p className="error" role="alert">{loanError}</p>}
-          <section className="cards">
-            {loans.map((loan) => {
-              const loanAccount = accounts.find((account) => account.id === loan.account_id);
-              const scheduleRows = installments.filter((item) => item.loan_id === loan.id);
-              const scheduleVisible = activeLoanScheduleId === loan.id;
-              return <article className="card account-card" key={loan.id}>
-                <p>{loan.loan_type} · {loan.interest_rate}% annual</p>
-                <h3>{loan.lender_name}</h3>
-                <div className="budget-values"><span>Original principal</span><b>{money(loan.original_principal_minor, loanAccount?.currency)}</b></div>
-                {loanAccount && <div className="budget-values"><span>Current account balance</span><Balance accountId={loan.account_id} currency={loanAccount.currency} /></div>}
-                <div className="loan-actions">
-                  {scheduleRows.length === 0
-                    ? <button className="secondary" onClick={() => generateLoanSchedule(loan)}>Generate schedule</button>
-                    : <button className="secondary" onClick={() => setActiveLoanScheduleId(scheduleVisible ? "" : loan.id)}>{scheduleVisible ? "Hide schedule" : "View schedule"}</button>}
-                </div>
-                {scheduleVisible && <div className="table loan-schedule">
-                  <table><thead><tr><th>Due</th><th>Principal</th><th>Interest</th><th>Total</th><th>Paid</th><th>Status</th><th /></tr></thead>
-                    <tbody>{scheduleRows.map((item) => <tr key={item.id}>
-                      <td>{item.due_date}</td>
-                      <td>{money(item.scheduled_principal_minor, loanAccount?.currency)}</td>
-                      <td>{money(item.scheduled_interest_minor, loanAccount?.currency)}</td>
-                      <td>{money(item.scheduled_total_minor, loanAccount?.currency)}</td>
-                      <td>{money(item.paid_total_minor, loanAccount?.currency)}</td>
-                      <td>{item.status}</td>
-                      <td>{item.status !== "paid" && <button className="text" onClick={() => setPaymentInstallment(item)}>Record payment</button>}</td>
-                    </tr>)}</tbody>
-                  </table>
-                </div>}
-              </article>;
-            })}
-            {loans.length === 0 && <article className="card"><p>No loans yet.</p></article>}
-          </section>
-        </>}
-        {page === "Cards" && <>
-          {cardError && <p className="error" role="alert">{cardError}</p>}
-          <section className="cards">
-          {cards.map((card) => <article className="card account-card" key={card.id}>
-            <p>{card.issuer ?? "Credit card"} · {card.currency}</p>
-            <h3>{card.card_name}</h3>
-            <div className="budget-values"><span>Outstanding</span><b>{money(card.outstanding_minor, card.currency)}</b></div>
-            <div className="budget-values"><span>Available limit</span><b>{money(card.available_limit_minor, card.currency)}</b></div>
-            <div className="budget-values"><span>Credit limit</span><b>{money(card.credit_limit_minor, card.currency)}</b></div>
-            <div className="loan-actions">
-              <button className="secondary" onClick={() => setCardAction({ card, mode: "purchase" })}>Record purchase</button>
-              <button className="primary" onClick={() => setCardAction({ card, mode: "payment" })} disabled={card.outstanding_minor <= 0}>Pay bill</button>
-              <button className="text" onClick={() => loadCardStatement(card)} disabled={statementLoadingId === card.id}>{statementLoadingId === card.id ? "Loading..." : "Statement this month"}</button>
-            </div>
-            {selectedCardStatement?.cardId === card.id && <div className="card-statement">
-              <p className="muted">{selectedCardStatement.statement.from} to {selectedCardStatement.statement.to}</p>
-              <div className="budget-values"><span>Opening balance</span><b>{money(selectedCardStatement.statement.openingBalanceMinor, card.currency)}</b></div>
-              {selectedCardStatement.statement.items.map((entry) => <div className="list-row" key={entry.journal_entry_id}>
-                <span>{entry.description}<small className="muted">{new Date(entry.effective_at).toLocaleDateString("en-IN")}</small></span>
-                <b>{money(entry.amount_minor, card.currency)}</b>
-              </div>)}
-              <div className="budget-values"><span>Closing balance</span><b>{money(selectedCardStatement.statement.closingBalanceMinor, card.currency)}</b></div>
-            </div>}
-          </article>)}
-          {cards.length === 0 && <article className="card"><p>No credit cards yet.</p></article>}
-          </section>
-        </>}
-        {page === "Imports" && <section className="import-layout">
-          <article className="card">
-            <h3>Statement import</h3>
-            <p className="muted">CSV, XLS, XLSX, and text-based PDFs are parsed in your browser. Scanned PDFs require OCR and are not supported. Parsed rows are staged for review before posting.</p>
-            <label>Account<select value={importAccountId} onChange={(event) => setImportAccountId(event.target.value)}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-            {importError && <p className="error">{importError}</p>}
-          </article>
-          <article className="card">
-            <h3>Import history</h3>
-            {imports.length === 0 && <p className="muted">No statements imported.</p>}
-            {imports.map((batch) => <div className="list-row" key={batch.id}>
-              <span>{batch.file_name}<small className="muted">{batch.status} · {batch.total_rows} rows · {batch.accepted_rows} posted · {batch.duplicate_rows} duplicates · {batch.rejected_rows} rejected</small></span>
-              <button className="text" onClick={() => reviewImport(batch.id)}>Review</button>
-            </div>)}
-          </article>
-          {selectedImport && <article className="card table import-preview">
-            <h3>Review {selectedImport.batch.file_name} <small className="muted">· {selectedImport.batch.status}</small></h3>
-            {selectedImport.reconciliation.status === "not_provided" && <p className="muted">No running balances were supplied; statement balance reconciliation is unavailable.</p>}
-            {selectedImport.reconciliation.status === "matched" && <p className="success">
-              Running balances reconcile across {selectedImport.reconciliation.checkedRows} row transitions. Implied opening {selectedImport.reconciliation.openingBalanceMinor === null ? "unavailable" : money(selectedImport.reconciliation.openingBalanceMinor,importCurrency)}; closing {selectedImport.reconciliation.reportedClosingBalanceMinor === null ? "unavailable" : money(selectedImport.reconciliation.reportedClosingBalanceMinor,importCurrency)}.
-            </p>}
-            {selectedImport.reconciliation.status === "incomplete" && <p className="error" role="status">
-              Balance reconciliation is incomplete. Missing balance rows: {selectedImport.reconciliation.missingBalanceRows.length}; invalid balance rows: {selectedImport.reconciliation.invalidBalanceRows.length}; invalid transaction rows: {selectedImport.reconciliation.invalidRows.length}. No balances were adjusted.
-            </p>}
-            {selectedImport.reconciliation.status === "discrepancy" && <div className="error" role="alert">
-              <p>Statement balances do not reconcile. No balances were adjusted; review these differences before posting.</p>
-              {selectedImport.reconciliation.discrepancies.map((difference) => <p key={difference.rowNumber}>
-                Row {difference.rowNumber}: expected {money(difference.expectedBalanceMinor,importCurrency)}, statement shows {money(difference.reportedBalanceMinor,importCurrency)} (difference {money(difference.differenceMinor,importCurrency)}).
-              </p>)}
-            </div>}
-            <table><thead><tr><th>Date</th><th>Description</th><th>Debit</th><th>Credit</th><th>Balance</th><th>State</th></tr></thead>
-              <tbody>{selectedImport.rows.map((row) => <tr key={row.id}><td>{row.transaction_date}</td><td>{row.raw_description}</td><td>{money(row.debit_minor,importCurrency)}</td><td>{money(row.credit_minor,importCurrency)}</td><td>{row.balance_minor == null ? "—" : money(row.balance_minor,importCurrency)}</td><td>{row.duplicate_status === "duplicate" ? "duplicate" : row.validation_status}</td></tr>)}</tbody>
-            </table>
-            {importRequiresAcknowledgement && selectedImport.batch.status === "draft" && <label>
-              <span><input type="checkbox" checked={acknowledgeReconciliation} onChange={(event) => setAcknowledgeReconciliation(event.target.checked)} /> I reviewed the balance warning and want to continue without adjusting balances.</span>
-            </label>}
-            <div className="modal-actions">
-              <button className="text" onClick={() => setSelectedImport(null)}>Close</button>
-              {selectedImport.batch.status === "draft" && <>
-                <button className="text" onClick={cancelImport}>Cancel import</button>
-                <button className="primary" onClick={approveAndConfirm} disabled={importRequiresAcknowledgement && !acknowledgeReconciliation}>Approve rows and post</button>
-              </>}
-            </div>
-          </article>}
-        </section>}
-      </main>
-      {modal && <Modal mode={modal} accounts={accounts} categories={categories} onClose={() => setModal(null)} onSaved={() => {
-        setModal(null);
-        refresh().catch((cause) => setLoadError(cause instanceof Error ? cause.message : "Could not refresh account data."));
-      }} />}
-      {editingTransaction && <EditTransactionModal transaction={editingTransaction} categories={categories} onClose={() => setEditingTransaction(null)} onSaved={() => {
-        setEditingTransaction(null);
-        refresh().catch((cause) => setLoadError(cause instanceof Error ? cause.message : "Could not refresh account data."));
-      }} />}
-      {editingBudget && <BudgetEditModal budget={editingBudget} categories={categories} onClose={() => setEditingBudget(null)} onSaved={() => {
-        setEditingBudget(null);
-        refresh().catch((cause) => setLoadError(cause instanceof Error ? cause.message : "Could not refresh account data."));
-      }} />}
-      {paymentInstallment && <InstallmentPaymentModal installment={paymentInstallment} accounts={accounts} currency={paymentCurrency} onClose={() => setPaymentInstallment(null)} onSaved={recordInstallmentPayment} />}
-      {cardAction && <CreditCardActionModal
-        card={cardAction.card}
-        mode={cardAction.mode}
-        accounts={accounts}
-        categories={categories}
-        onClose={() => setCardAction(null)}
-        onSaved={() => {
-          setCardAction(null);
-          setSelectedCardStatement(null);
-          refresh().catch((cause) => setCardError(cause instanceof Error ? cause.message : "Could not refresh credit card data."));
-        }}
-      />}
-    </div>
-  );
-}
-
-function Balance({ accountId, currency }: { accountId: string; currency: string }) {
-  const [balance, setBalance] = useState<number | null>(null);
-  useEffect(() => { api<{ balanceMinor: number }>(`/api/v1/accounts/${accountId}/balance`).then((data: { balanceMinor: number }) => setBalance(data.balanceMinor)).catch(() => setBalance(null)); }, [accountId]);
-  return <strong className="balance">{balance === null ? "Loading..." : money(balance, currency)}</strong>;
-}
-
-function BudgetCard({ budget, onEdit, onArchive }: { budget: Budget; onEdit: () => void; onArchive: () => void }) {
-  const [performance, setPerformance] = useState<BudgetPerformance | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    api<BudgetPerformance>(`/api/v1/budgets/${budget.id}/performance`)
-      .then((result) => { if (active) setPerformance(result); })
-      .catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : "Could not load category budget performance."); });
-    return () => { active = false; };
-  }, [budget.id]);
-
-  const spent = Number(budget.spent_minor ?? 0);
-  const remaining = budget.total_limit_minor - spent;
-  const utilization = budget.total_limit_minor > 0
-    ? Math.min(100, (spent / budget.total_limit_minor) * 100)
-    : 0;
-  return <article className="card account-card">
-    <div className="budget-actions"><button className="text" onClick={onEdit}>Edit</button><button className="text" onClick={onArchive}>Archive</button></div>
-    <p>{budget.period_type} · {budget.start_date} – {budget.end_date}</p>
-    <h3>{budget.name}</h3>
-    {budget.category_names && <small className="muted">{budget.category_names}</small>}
-    <div className="budget-values"><span>Spent <b>{money(spent, budget.currency)}</b></span><span>Limit <b>{money(budget.total_limit_minor, budget.currency)}</b></span></div>
-    <div className={`bar ${spent > budget.total_limit_minor ? "over-budget" : "expense"}`} role="progressbar" aria-valuenow={Math.round(utilization)} aria-valuemin={0} aria-valuemax={100} aria-label={`${budget.name} budget used`}>
-      <i style={{ width: `${utilization}%` }} />
-    </div>
-    <p className={remaining < 0 ? "error" : "muted"}>{remaining < 0 ? "Over budget by" : "Remaining"} {money(Math.abs(remaining), budget.currency)}</p>
-    {performance?.categoryAllocations.map((allocation) => {
-      const progress = Math.min(100, allocation.utilizationPercent);
-      return <div className="allocation-performance" key={allocation.categoryId}>
-        <div className="budget-values"><span>{allocation.categoryName}</span><b>{money(allocation.spentMinor, budget.currency)} / {money(allocation.limitMinor, budget.currency)}</b></div>
-        <div className={`bar ${allocation.spentMinor > allocation.limitMinor ? "over-budget" : "expense"}`} role="progressbar" aria-valuenow={Math.round(progress)} aria-valuemin={0} aria-valuemax={100} aria-label={`${allocation.categoryName} allocation used`}>
-          <i style={{ width: `${progress}%` }} />
-        </div>
-        <small className={allocation.remainingMinor < 0 ? "error" : "muted"}>
-          {allocation.remainingMinor < 0 ? "Over allocation by" : "Allocation remaining"} {money(Math.abs(allocation.remainingMinor), budget.currency)}
-        </small>
-      </div>;
-    })}
-    {error && <p className="error">{error}</p>}
-  </article>;
-}
-
-function InstallmentPaymentModal({ installment, accounts, currency, onClose, onSaved }: {
-  installment: Installment;
-  accounts: Account[];
-  currency: string;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const paymentAccounts = accounts.filter((account) =>
-    ["bank", "cash", "investment"].includes(account.account_type) && account.currency === currency,
-  );
-  const [paymentAccountId, setPaymentAccountId] = useState(
-    paymentAccounts[0]?.id ?? "",
-  );
-  const [principal, setPrincipal] = useState(String(installment.scheduled_principal_minor / 100));
-  const [interest, setInterest] = useState(String(installment.scheduled_interest_minor / 100));
-  const [fees, setFees] = useState(String(installment.scheduled_fees_minor / 100));
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
-  const availableAccounts = paymentAccounts;
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setError("");
-    try {
-      await api(`/api/v1/installments/${installment.id}/payment`, {
-        method: "POST",
-        body: JSON.stringify({
-          paymentAccountId,
-          principalMinor: Math.round(Number(principal) * 100),
-          interestMinor: Math.round(Number(interest) * 100),
-          feesMinor: Math.round(Number(fees) * 100),
-          idempotencyKey: crypto.randomUUID(),
-        }),
-      });
-      onSaved();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not record installment payment.");
-    } finally {
-      setSaving(false);
-    }
-  };
-  return <div className="backdrop" role="dialog" aria-modal="true">
-    <form className="card modal" onSubmit={submit}>
-      <h2>Record EMI payment</h2>
-      <p className="muted">Installment #{installment.installment_number} · due {installment.due_date} · scheduled {money(installment.scheduled_total_minor, currency)}</p>
-      <label>Payment account<select value={paymentAccountId} onChange={(event) => setPaymentAccountId(event.target.value)} required>
-        {availableAccounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
-      </select></label>
-      {availableAccounts.length === 0 && <p className="error">Add an active bank, cash, or investment account in the installment currency first.</p>}
-      <label>Principal paid<input type="number" min="0" step="0.01" value={principal} onChange={(event) => setPrincipal(event.target.value)} required /></label>
-      <label>Interest paid<input type="number" min="0" step="0.01" value={interest} onChange={(event) => setInterest(event.target.value)} required /></label>
-      <label>Fees paid<input type="number" min="0" step="0.01" value={fees} onChange={(event) => setFees(event.target.value)} required /></label>
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="modal-actions"><button type="button" className="text" onClick={onClose}>Cancel</button><button type="submit" className="primary" disabled={saving || availableAccounts.length === 0}>{saving ? "Saving..." : "Post payment"}</button></div>
-    </form>
+        </section>
+        <section className="dashboard-grid">
+          <article className="panel"><div className="panel-head"><div><p className="eyebrow">SELECTED PERIOD</p><h3>Spending by category</h3></div><button className="text"onClick={()=>setPage("Reports")}>Explore reports</button></div><div className="spending-total"><span>Categorized spending</span><b>{money(categorizedSpendMinor,summary.currency)}</b></div><DonutChart items={allSpendingItems.map((item,index)=>({label:item.category_name,value:item.amount_minor,color:spendingColors[index%spendingColors.length]!}))}total={categorizedSpendMinor}currency={summary.currency}format={money}onSelect={label=>{setSelectedCategory(label);setTransactionTypeFilter("all");setTransactionAccountFilter("");setTransactionSearch("");setTransactionCategoryFilter("");setPage("Transactions")}}/></article>
+          <article className="panel"><div className="panel-head"><div><p className="eyebrow">YOUR ACCOUNTS</p><h3>Balances at a glance</h3></div><button className="text"onClick={()=>setPage("Accounts")}>Manage accounts</button></div><div className="account-breakdown">{accounts.slice(0,7).map(account=><div key={account.id}><div className={`account-icon ${account.account_type}`}>{account.account_type==="credit_card"?"C":account.account_type==="loan"?"L":account.account_type==="cash"?"₹":"A"}</div><div><span>{account.name}</span><small>{account.institution_name||account.account_type.replace("_"," ")}</small></div><b>{money(account.balanceMinor,account.currency)}</b></div>)}</div>{accounts.length===0&&<p className="muted">Add an account to start tracking balances.</p>}</article>
+        </section>
+        <section className="chart-grid">
+          <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LAST SIX MONTHS</p><h3>Income vs. expenses</h3></div><button className="text"onClick={()=>setPage("Reports")}>Full analytics</button></div><CashFlowChart items={trends.slice(-6)}currency={summary.currency}format={money}/></article>
+          <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">POSTED LEDGER HISTORY</p><h3>Net-worth movement</h3></div></div><NetWorthChart items={trends}currency={summary.currency}format={money}/><small className="chart-footnote">Reconstructed from posted entries. No estimates.</small></article>
+        </section>
+        <section className="dashboard-grid dashboard-secondary">
+          <article className="panel budget-overview"><div className="panel-head"><div><p className="eyebrow">PLAN VS. ACTUAL</p><h3>Budget health</h3></div><button className="text"onClick={()=>setPage("Budgets")}>View budgets</button></div>{budgetLimitMinor>0?<><div className="budget-summary"><div><span>Remaining</span><b className={budgetRemainingMinor<0?"negative":"positive"}>{money(budgetRemainingMinor,summary.currency)}</b></div><div><span>Spent of {money(budgetLimitMinor,summary.currency)}</span><b>{Math.round(budgetSpentMinor/budgetLimitMinor*100)}%</b></div></div><div className="budget-progress"><i className={budgetSpentMinor>budgetLimitMinor?"over-budget":""}style={{width:`${Math.min(100,Math.max(0,budgetSpentMinor/budgetLimitMinor*100))}%`}}/></div><p className="muted">{periodBudgets.length} active budget{periodBudgets.length===1?"":"s"} overlapping the selected period.</p></>:<div className="empty-state"><span className="empty-symbol">◔</span><b>No active budgets for this period</b><p>Create a spending plan to track progress here.</p><button className="secondary"onClick={()=>setModal("budget")}>Create a budget</button></div>}</article>
+          <article className="panel insight-banner"><div><p className="eyebrow">PERSONAL FINANCIAL INSIGHT</p><h3>{insights[0]?.title??"Insights appear as you track activity"}</h3><p>{insights[0]?.description??"Add transactions and budgets to receive data-backed spending signals."}</p>{insights[0]&&<span className={`insight-severity ${insights[0].severity}`}>{insights[0].severity==="warning"?"Needs attention":"Based on your activity"}</span>}</div><div className="insight-orb"/></article>
+        </section>
+        <section className="dashboard-grid dashboard-secondary">
+          <article className="panel"><div className="panel-head"><div><p className="eyebrow">LATEST ACTIVITY</p><h3>Recent transactions</h3></div><button className="text"onClick={()=>{setSelectedCategory(null);setTransactionTypeFilter("all");setPage("Transactions")}}>View all</button></div><div className="activity-list">{transactions.slice(0,6).map(item=><button className="activity-row activity-row-button"key={item.id}onClick={()=>setSelectedTransaction(item)}><div className={`merchant-icon ${item.transaction_type}`}aria-hidden="true">{merchantInitials(item)}</div><div><span>{item.description||item.transaction_type}</span><small>{item.account_name} · {item.category_name||"Uncategorized"} · {new Date(item.transaction_at).toLocaleDateString("en-IN")}</small></div><b className={item.transaction_type==="income"?"income":"expense"}>{item.transaction_type==="expense"?"−":"+"}{money(item.amount_minor,item.currency)}</b></button>)}{transactions.length===0&&<div className="empty-state"><b>No transactions yet</b><p>Your activity will appear here after your first entry.</p><button className="secondary"onClick={()=>setModal("transaction")}>Add your first transaction</button></div>}</div></article>
+          <article className="panel"><div className="panel-head"><div><p className="eyebrow">NEXT 30 DAYS</p><h3>Upcoming payments</h3></div></div><p className="muted">Credit-card amounts are current ledger-balance estimates, not issuer statement or minimum due amounts.</p><div className="activity-list payment-timeline">{reminders.slice(0,5).map(item=><div className="activity-row"key={`${item.type}-${item.id}`}><div className="payment-date"><b>{new Date(`${item.dueDate}T00:00:00`).getDate()}</b><small>{new Date(`${item.dueDate}T00:00:00`).toLocaleDateString("en-IN",{month:"short"})}</small></div><div><span>{item.title}</span><small>{item.accountName} · Due {new Date(`${item.dueDate}T00:00:00`).toLocaleDateString("en-IN")}</small></div><b className="expense">{money(item.amountMinor,item.currency)}</b></div>)}{reminders.length===0&&<div className="empty-state"><b>You're all caught up</b><p>No scheduled payments are due in the next 30 days.</p></div>}</div></article>
+        </section>
+      </>}
+      {!loading&&page==="Accounts"&&<>
+        <section className="metrics account-metrics"><article className="metric"><span>Tracked accounts</span><b>{accounts.length}</b></article><article className="metric"><span>Available bank &amp; cash</span><b>{money(availableBalanceMinor,summary.currency)}</b></article><article className="metric"><span>Credit-card outstanding</span><b>{money(creditCardOutstanding,summary.currency)}</b></article><article className="metric"><span>Net worth</span><b>{money(summary.netWorthMinor,summary.currency)}</b></article></section>
+        <section className="dashboard-grid account-analytics"><article className="panel"><div className="panel-head"><div><p className="eyebrow">AVAILABLE ASSETS</p><h3>Bank and cash distribution</h3></div></div><DonutChart items={accountDistribution.map((account,index)=>({label:account.name,value:account.balanceMinor,color:spendingColors[index%spendingColors.length]!}))}total={accountDistribution.reduce((total,account)=>total+account.balanceMinor,0)}currency={summary.currency}format={money}/></article><article className="panel"><div className="panel-head"><div><p className="eyebrow">BANK-WISE COMPARISON</p><h3>Positive account balances</h3></div></div><HorizontalBarChart items={accountDistribution.map(account=>({label:account.name,values:[account.balanceMinor]}))}series={[{label:"Available balance",color:"var(--accent)"}]}format={value=>money(value,summary.currency)}/></article></section>
+        <div className="filter-toolbar"><label className="search-field"><span>Search accounts</span><input type="search"placeholder="Name or institution"value={accountSearch}onChange={event=>setAccountSearch(event.target.value)}/></label><label className="select-field"><span>Account type</span><select value={accountTypeFilter}onChange={event=>setAccountTypeFilter(event.target.value)}><option value="all">All types</option><option value="bank">Bank</option><option value="cash">Cash</option><option value="credit_card">Credit cards</option><option value="loan">Loans</option><option value="investment">Investments</option></select></label></div>
+        <section className="panel"><div className="panel-head"><div><p className="eyebrow">TRACKED FINANCIAL ACCOUNTS</p><h3>Accounts</h3></div><span className="status-pill">{visibleAccounts.length} shown</span></div><div className="account-list">{visibleAccounts.map(account=><div className="account-row"key={account.id}><div className={`account-icon ${account.account_type}`}>{account.account_type==="credit_card"?"C":account.account_type==="loan"?"L":account.account_type==="cash"?"₹":"A"}</div><div className="account-row-main"><b>{account.name}</b><span>{account.institution_name||account.account_type.replace("_"," ")}{account.masked_account_number?` · ${account.masked_account_number}`:""}</span></div><span className="status-pill">{account.status}</span><b className="account-row-balance">{money(account.balanceMinor,account.currency)}</b><button className="text"onClick={()=>{setTransactionAccountFilter(account.name);setTransactionDateFrom("");setTransactionDateTo("");setPage("Transactions")}}>Activity</button></div>)}{visibleAccounts.length===0&&<div className="empty-state"><b>{accounts.length?"No accounts match those filters":"No accounts linked yet"}</b><p>{accounts.length?"Try another search or account type.":"Add a manual tracking account to see balances here."}</p></div>}</div><button className="secondary add-account-action"onClick={()=>setModal("account")}>+ Add manual account</button></section>
+      </>}
+      {!loading&&page==="Transactions"&&<>
+        <div className="section-toolbar">{selectedCategory?<button className="category-filter"onClick={()=>setSelectedCategory(null)}>Category: {selectedCategory} <span>× Clear</span></button>:<span/>}<button className="secondary"onClick={()=>setModal("transfer")}>Move money</button></div>
+        <section className="metrics transaction-metrics"><article className="metric"><span>Income · loaded matches</span><b className="positive">{money(loadedIncomeMinor,summary.currency)}</b></article><article className="metric"><span>Expenses · loaded matches</span><b className="negative">{money(loadedExpenseMinor,summary.currency)}</b></article><article className="metric"><span>Transactions · recent 500 max</span><b>{filteredTransactions.length}</b></article></section>
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LAST 30 DAYS</p><h3>Daily spending</h3></div></div><DailySpendChart items={dailySpend}currency={summary.currency}format={money}/></article>
+        <section className="panel transaction-panel"><div className="transaction-toolbar"><label className="search-field"><span>Search activity</span><input type="search"placeholder="Merchant, category, or account"value={transactionSearch}onChange={event=>setTransactionSearch(event.target.value)}/></label><label className="select-field"><span>Type</span><select value={transactionTypeFilter}onChange={event=>setTransactionTypeFilter(event.target.value as "all"|"income"|"expense")}><option value="all">All activity</option><option value="expense">Expenses</option><option value="income">Income</option></select></label><label className="select-field"><span>Account</span><select value={transactionAccountFilter}onChange={event=>setTransactionAccountFilter(event.target.value)}><option value="">All accounts</option>{accounts.map(account=><option key={account.id}value={account.name}>{account.name}</option>)}</select></label><label className="select-field"><span>Category</span><select value={transactionCategoryFilter}onChange={event=>setTransactionCategoryFilter(event.target.value)}><option value="">All categories</option>{categories.map(category=><option key={category.id}value={category.name}>{category.name}</option>)}</select></label><label className="select-field"><span>Sort</span><select value={transactionSort}onChange={event=>setTransactionSort(event.target.value as typeof transactionSort)}><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="largest">Largest amount</option></select></label><label className="search-field date-field"><span>From</span><input type="date"value={transactionDateFrom}onChange={event=>setTransactionDateFrom(event.target.value)}/></label><label className="search-field date-field"><span>To</span><input type="date"value={transactionDateTo}onChange={event=>setTransactionDateTo(event.target.value)}/></label><button className="primary"onClick={()=>setModal("transaction")}>+ Add transaction</button></div>
+          <div className="activity-list">{filteredTransactionPage.map(item=><button className="activity-row activity-row-button"key={item.id}onClick={()=>setSelectedTransaction(item)}><div className={`merchant-icon ${item.transaction_type}`}aria-hidden="true">{merchantInitials(item)}</div><div><span>{item.description||item.transaction_type}</span><small>{item.account_name} · {item.category_name||"Uncategorized"} · {new Date(item.transaction_at).toLocaleDateString("en-IN")}</small></div><b className={item.transaction_type==="income"?"income":"expense"}>{item.transaction_type==="expense"?"−":"+"}{money(item.amount_minor,item.currency)}</b></button>)}{filteredTransactions.length===0&&<div className="empty-state"><span className="empty-symbol">⌕</span><b>{transactions.length?"No matching activity":"No transactions yet"}</b><p>{transactions.length?"Clear a filter or try another search.":"Add a transaction or import a statement to get started."}</p>{!transactions.length&&<button className="secondary"onClick={()=>setModal("transaction")}>Add transaction</button>}</div>}</div>
+          {filteredTransactions.length>filteredTransactionPage.length&&<button className="secondary load-more"onClick={()=>setTransactionVisibleLimit(value=>value+30)}>Load more transactions</button>}
+        </section>
+      </>}
+      {!loading&&page==="Imports"&&<ImportPage accounts={accounts}categories={categories}onImported={()=>void refresh()}onGoAccounts={()=>setPage("Accounts")}/>}
+      {!loading&&page==="Budgets"&&<><section className="metrics"><article className="metric"><span>Total planned</span><b>{money(budgets.filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((total,item)=>total+item.total_limit_minor,0),summary.currency)}</b></article><article className="metric"><span>Spent so far</span><b>{money(budgets.filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((total,item)=>total+item.spent_minor,0),summary.currency)}</b></article><article className="metric"><span>Remaining</span><b>{money(budgets.filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((total,item)=>total+item.total_limit_minor-item.spent_minor,0),summary.currency)}</b></article></section><section className="cards-grid budget-grid">{budgets.map(budget=>{const usage=budget.total_limit_minor?Math.round(budget.spent_minor/budget.total_limit_minor*100):0;const remaining=budget.total_limit_minor-budget.spent_minor;return <article className="account-card budget-card"key={budget.id}><div className="budget-card-top"><span className="eyebrow">{budget.period_type} PLAN</span><span className={`budget-health ${usage>=100?"over":usage>=80?"watch":"healthy"}`}>{usage>=100?"Over budget":usage>=80?"Near limit":"On track"}</span></div><h3>{budget.name}</h3><div className="budget-remaining"><span>Remaining</span><b className={remaining<0?"negative":"positive"}>{money(remaining,budget.currency)}</b></div><div className="budget-progress"><i className={usage>=100?"over-budget":""}style={{width:`${Math.min(100,Math.max(0,usage))}%`}}/></div><div className="budget-values"><span>{money(budget.spent_minor,budget.currency)} spent</span><b>of {money(budget.total_limit_minor,budget.currency)}</b></div><small className="budget-usage">{usage}% utilized</small></article>})}{budgets.length===0&&<article className="empty-state panel"><span className="empty-symbol">◔</span><b>Give your money a plan</b><p>Create a monthly budget and track spending against it.</p><button className="secondary"onClick={()=>setModal("budget")}>Create first budget</button></article>}<button className="add-card"onClick={()=>setModal("budget")}><span>+</span><b>Create a budget</b><small>Set a monthly spending limit</small></button></section></>}
+      {!loading&&page==="Reports"&&<><section className="report-controls panel"><div><p className="eyebrow">REPORTING PERIOD</p><h3>Choose a date range</h3></div><form className="report-filters"><label>From<input type="date"value={reportFrom}onChange={event=>setReportFrom(event.target.value)}required/></label><label>To<input type="date"value={reportTo}onChange={event=>setReportTo(event.target.value)}required/></label></form></section><section className="metrics report-metrics"><article className="metric"><span>Income · selected period</span><b className="positive">{money(summary.incomeMinor,summary.currency)}</b></article><article className="metric"><span>Expenses · selected period</span><b className="negative">{money(summary.expenseMinor,summary.currency)}</b></article><article className="metric"><span>Net cash flow</span><b className={monthlySurplusMinor>=0?"positive":"negative"}>{money(monthlySurplusMinor,summary.currency)}</b></article><article className="metric"><span>Net worth · current</span><b>{money(summary.netWorthMinor,summary.currency)}</b></article></section><section className="dashboard-grid report-grid"><article className="panel"><div className="panel-head"><div><p className="eyebrow">SPENDING MIX</p><h3>Category analysis</h3></div></div><div className="spending-chart">{categorySpending.filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase()).sort((a,b)=>b.amount_minor-a.amount_minor).map((item,index)=>{const total=categorySpending.filter(entry=>entry.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((sum,entry)=>sum+entry.amount_minor,0);const max=Math.max(1,...categorySpending.filter(entry=>entry.currency.toUpperCase()===summary.currency.toUpperCase()).map(entry=>entry.amount_minor));return <button className="spending-row"key={`${item.category_name}-${item.currency}`}onClick={()=>{setSelectedCategory(item.category_name);setPage("Transactions")}}><div className="spending-row-head"><span><i style={{background:spendingColors[index%spendingColors.length]}}/>{item.category_name}</span><b>{money(item.amount_minor,item.currency)}</b></div><div className="spending-track"><i style={{width:`${item.amount_minor/max*100}%`,background:spendingColors[index%spendingColors.length]}}/></div><small>{total?Math.round(item.amount_minor/total*100):0}% of category spending · {item.transaction_count} transactions</small></button>})}{categorySpending.length===0&&<div className="empty-state"><b>No report data for this period</b><p>Transactions in the selected date range will appear here.</p></div>}</div></article><article className="panel report-summary"><div className="panel-head"><div><p className="eyebrow">PERIOD SUMMARY</p><h3>Your cash flow</h3></div></div><div className="cashflow-surplus"><span>Income less expenses</span><b className={monthlySurplusMinor>=0?"positive":"negative"}>{money(monthlySurplusMinor,summary.currency)}</b></div><div className="cashflow-bars"><div><span>Income</span><div className="cashflow-track"><i className="income-fill"style={{width:`${summary.incomeMinor/cashflowScale*100}%`}}/></div><b>{money(summary.incomeMinor,summary.currency)}</b></div><div><span>Expenses</span><div className="cashflow-track"><i className="expense-fill"style={{width:`${summary.expenseMinor/cashflowScale*100}%`}}/></div><b>{money(summary.expenseMinor,summary.currency)}</b></div></div><p className="muted">Savings rate: {summary.incomeMinor?`${savingsRate}%`:"Not available without income in this period."}</p></article></section></>}
+      {!loading&&page==="Reports"&&<section className="chart-grid report-charts">
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LAST TWELVE MONTHS</p><h3>Income and expense comparison</h3></div></div><CashFlowChart items={trends}currency={summary.currency}format={money}/></article>
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">CATEGORY MIX</p><h3>Spending distribution</h3></div></div><DonutChart items={allSpendingItems.map((item,index)=>({label:item.category_name,value:item.amount_minor,color:spendingColors[index%spendingColors.length]!}))}total={categorizedSpendMinor}currency={summary.currency}format={money}onSelect={label=>{setSelectedCategory(label);setTransactionCategoryFilter(label);setPage("Transactions")}}/></article>
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LAST THIRTY DAYS</p><h3>Daily expense trend</h3></div></div><DailySpendChart items={dailySpend}currency={summary.currency}format={money}/></article>
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LEDGER HISTORY</p><h3>Net-worth progression</h3></div></div><NetWorthChart items={trends}currency={summary.currency}format={money}/><small className="chart-footnote">Month-end amounts reconstructed from posted ledger entries; no estimated history.</small></article>
+      </section>}
+      {!loading&&page==="Budgets"&&<section className="chart-grid budget-analytics">
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">OVERALL PLAN</p><h3>Budget utilisation</h3></div></div><DonutChart items={[{label:"Spent",value:Math.min(totalBudgetPlan,totalBudgetSpent),color:"var(--negative)"},{label:"Remaining",value:Math.max(0,totalBudgetPlan-totalBudgetSpent),color:"var(--positive)"}]}total={totalBudgetPlan}currency={summary.currency}format={money}/><small className="chart-footnote">{totalBudgetSpent>totalBudgetPlan?`${money(totalBudgetSpent-totalBudgetPlan,summary.currency)} over plan`:"Actual posted spending compared with active budgets."}</small></article>
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">PLAN VS. ACTUAL</p><h3>Budget-by-budget comparison</h3></div></div><HorizontalBarChart items={currentCurrencyBudgets.map(budget=>({label:budget.name,values:[budget.spent_minor,budget.total_limit_minor]}))}series={[{label:"Spent",color:"var(--negative)"},{label:"Planned",color:"var(--accent)"}]}format={value=>money(value,summary.currency)}/></article>
+        <article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">MONTHLY CONTEXT</p><h3>Income vs. expenses</h3></div></div><CashFlowChart items={trends.slice(-6)}currency={summary.currency}format={money}/></article>
+        <p className="chart-footnote">The API stores overall budget limits but not category allocations or forecast history; no category-level prediction is shown.</p>
+      </section>}
+      {!loading&&page==="Income"&&<section className="income-workspace">
+        <section className="metrics"><article className="metric"><span>Actual income · selected period</span><b className="positive">{money(summary.incomeMinor,summary.currency)}</b></article><article className="metric"><span>Net cash flow</span><b className={monthlySurplusMinor>=0?"positive":"negative"}>{money(monthlySurplusMinor,summary.currency)}</b></article><article className="metric"><span>Income sources · latest 500</span><b>{currentIncomeSources.size}</b></article></section>
+        <section className="chart-grid"><article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LAST TWELVE MONTHS</p><h3>Income history</h3></div></div><CashFlowChart items={trends}currency={summary.currency}format={money}/></article><article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">RECENT POSTED TRANSACTIONS</p><h3>Income by category</h3></div></div><HorizontalBarChart items={[...currentIncomeSources].map(([label,value])=>({label,values:[value]}))}series={[{label:"Recent income",color:"var(--positive)"}]}format={value=>money(value,summary.currency)}/></article></section>
+        <article className="panel"><div className="panel-head"><div><p className="eyebrow">ACTUAL TRANSACTIONS</p><h3>Income activity</h3></div><button className="primary"onClick={()=>setModal("transaction")}>Add income</button></div><div className="activity-list">{transactions.filter(item=>item.transaction_type==="income").map(item=><button className="activity-row activity-row-button"key={item.id}onClick={()=>setSelectedTransaction(item)}><div className="merchant-icon income">{merchantInitials(item)}</div><div><span>{item.description||"Income"}</span><small>{item.account_name} · {item.category_name||"Uncategorized"} · {new Date(item.transaction_at).toLocaleDateString("en-IN")}</small></div><b className="income">{money(item.amount_minor,item.currency)}</b></button>)}{transactions.every(item=>item.transaction_type!=="income")&&<div className="empty-state"><b>No recent income transactions</b><p>Expected salary dates and salary forecasting are not configured; only posted income is shown.</p></div>}</div></article>
+      </section>}
+      {!loading&&page==="Cards"&&<section className="cards-workspace">
+        <section className="metrics"><article className="metric"><span>Total credit limit</span><b>{money(totalCardLimit,summary.currency)}</b></article><article className="metric"><span>Ledger outstanding</span><b>{money(creditCardOutstanding,summary.currency)}</b></article><article className="metric"><span>Available credit</span><b>{money(Math.max(0,totalCardLimit-creditCardOutstanding),summary.currency)}</b></article><article className="metric"><span>Utilisation</span><b>{totalCardLimit?`${cardUtilization}%`:"—"}</b></article></section>
+        <section className="chart-grid"><article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">CREDIT UTILISATION</p><h3>Outstanding vs. available</h3></div></div><DonutChart items={[{label:"Outstanding",value:Math.min(totalCardLimit,creditCardOutstanding),color:"var(--negative)"},{label:"Available",value:Math.max(0,totalCardLimit-creditCardOutstanding),color:"var(--positive)"}]}total={totalCardLimit}currency={summary.currency}format={money}/><small className="chart-footnote">Outstanding uses tracked ledger balances, not issuer statements.</small></article><article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">CARD COMPARISON</p><h3>Limit and ledger balance</h3></div></div><HorizontalBarChart items={creditCards.filter(card=>card.currency.toUpperCase()===summary.currency.toUpperCase()).map(card=>({label:card.card_name,values:[Math.max(0,accounts.find(account=>account.id===card.account_id)?.balanceMinor??0),card.credit_limit_minor]}))}series={[{label:"Outstanding",color:"var(--negative)"},{label:"Credit limit",color:"var(--blue)"}]}format={value=>money(value,summary.currency)}/></article></section>
+        <article className="panel"><div className="panel-head"><div><p className="eyebrow">TRACKED CARDS</p><h3>Cards and due dates</h3></div>{accounts.some(account=>account.account_type==="credit_card")&&<button className="primary"onClick={()=>setModal("credit-card")}>Set up card</button>}</div><div className="account-list">{creditCards.map(card=>{const account=accounts.find(item=>item.id===card.account_id);const outstanding=Math.max(0,account?.balanceMinor??0);return <div className="account-row"key={card.id}><div className="account-icon credit_card">C</div><div className="account-row-main"><b>{card.card_name}</b><span>{card.issuer||account?.institution_name||"Issuer not set"} · {account?.name||"Account unavailable"}</span></div><span className="status-pill">{card.due_day?`Due day ${card.due_day}`:"Due date not set"}</span><b className="account-row-balance">{money(outstanding,card.currency)}</b><span className="muted">{money(card.credit_limit_minor,card.currency)} limit</span></div>})}{creditCards.length===0&&<div className="empty-state"><b>No card details configured</b><p>First add a manual credit-card tracking account, then set its limit and due day here.</p><button className="secondary"onClick={()=>{setPage("Accounts");setModal("account")}}>Add a credit-card account</button></div>}</div></article>
+      </section>}
+      {!loading&&page==="Loans"&&<section className="loans-workspace">
+        <section className="metrics"><article className="metric"><span>Tracked loans</span><b>{currentCurrencyLoans.length}</b></article><article className="metric"><span>Current outstanding</span><b>{money(totalLoanOutstanding,summary.currency)}</b></article><article className="metric"><span>Upcoming installments</span><b>{currentCurrencyReminders.filter(item=>item.type==="installment").length}</b></article><article className="metric"><span>Scheduled EMI total · next 30 days</span><b>{money(currentCurrencyReminders.filter(item=>item.type==="installment").reduce((total,item)=>total+item.amountMinor,0),summary.currency)}</b></article></section>
+        <section className="chart-grid"><article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">LOAN COMPARISON</p><h3>Original principal vs. outstanding</h3></div></div><HorizontalBarChart items={currentCurrencyLoans.map(loan=>({label:loan.lender_name,values:[Math.max(0,accounts.find(account=>account.id===loan.account_id)?.balanceMinor??0),loan.original_principal_minor]}))}series={[{label:"Outstanding",color:"var(--negative)"},{label:"Original principal",color:"var(--blue)"}]}format={value=>money(value,summary.currency)}/></article><article className="panel chart-panel"><div className="panel-head"><div><p className="eyebrow">UPCOMING EMI</p><h3>Next scheduled installments</h3></div></div><div className="activity-list">{currentCurrencyReminders.filter(item=>item.type==="installment").slice(0,8).map(item=><div className="activity-row"key={item.id}><div className="payment-date"><b>{new Date(`${item.dueDate}T00:00:00`).getDate()}</b><small>{new Date(`${item.dueDate}T00:00:00`).toLocaleDateString("en-IN",{month:"short"})}</small></div><div><span>{item.title}</span><small>{item.accountName} · {item.dueDate}</small></div><b className="expense">{money(item.amountMinor,item.currency)}</b></div>)}{currentCurrencyReminders.filter(item=>item.type==="installment").length===0&&<div className="empty-state"><b>No scheduled installments in the next 30 days</b></div>}</div></article></section>
+        <article className="panel"><div className="panel-head"><div><p className="eyebrow">LOAN PORTFOLIO</p><h3>Loans and repayment progress</h3></div>{accounts.some(account=>account.account_type==="loan")&&<button className="primary"onClick={()=>setModal("loan")}>Add loan</button>}</div><div className="account-list">{currentCurrencyLoans.map(loan=>{const outstanding=Math.max(0,accounts.find(account=>account.id===loan.account_id)?.balanceMinor??0);const repaid=Math.max(0,loan.original_principal_minor-outstanding);return <div className="account-row"key={loan.id}><div className="account-icon loan">L</div><div className="account-row-main"><b>{loan.lender_name}</b><span>{loan.loan_type} · {loan.tenure_months?`${loan.tenure_months} months`:"tenure not set"}</span></div><span className="status-pill">{loan.interest_rate}% rate</span><b className="account-row-balance">{money(outstanding,summary.currency)}</b><span className="muted">{loan.original_principal_minor?Math.min(100,Math.round(repaid/loan.original_principal_minor*100)):0}% repaid</span></div>})}{currentCurrencyLoans.length===0&&<div className="empty-state"><b>No loans configured</b><p>Add a manual loan account, then record its principal and repayment schedule.</p><button className="secondary"onClick={()=>{setPage("Accounts");setModal("account")}}>Add a loan account</button></div>}</div><p className="chart-footnote">Repayment progress is a simple principal-to-ledger comparison; interest amortization and early-payment changes are not modeled.</p></article>
+        <article className="panel installment-panel"><div className="panel-head"><div><p className="eyebrow">FULL SCHEDULE</p><h3>Installment timeline</h3></div></div><div className="account-list">{installments.filter(item=>currentCurrencyLoans.some(loan=>loan.id===item.loan_id)).slice(0,12).map(item=><div className="account-row"key={item.id}><div className="payment-date"><b>{new Date(`${item.due_date}T00:00:00`).getDate()}</b><small>{new Date(`${item.due_date}T00:00:00`).toLocaleDateString("en-IN",{month:"short"})}</small></div><div className="account-row-main"><b>{item.lender_name} · installment {item.installment_number}</b><span>{item.due_date} · paid {money(item.paid_minor,summary.currency)}</span></div><span className="status-pill">{item.status}</span><b className="account-row-balance">{money(item.total_minor,summary.currency)}</b></div>)}{installments.length===0&&<div className="empty-state"><b>No installment schedule available</b><p>A schedule is created when a loan is configured with a tenure.</p></div>}</div></article>
+      </section>}
+      {!loading&&page==="Bills"&&<section className="bills-workspace">
+        <section className="metrics"><article className="metric"><span>Recurring rules</span><b>{recurringRules.length}</b></article><article className="metric"><span>Upcoming scheduled payments</span><b>{currentCurrencyReminders.length}</b></article><article className="metric"><span>Scheduled total · next 30 days</span><b>{money(currentCurrencyReminders.reduce((total,item)=>total+item.amountMinor,0),summary.currency)}</b></article></section>
+        <section className="dashboard-grid"><article className="panel"><div className="panel-head"><div><p className="eyebrow">PAYMENT TIMELINE</p><h3>Upcoming · next 30 days</h3></div></div><div className="activity-list payment-timeline">{reminders.map(item=><div className="activity-row"key={`${item.type}-${item.id}`}><div className="payment-date"><b>{new Date(`${item.dueDate}T00:00:00`).getDate()}</b><small>{new Date(`${item.dueDate}T00:00:00`).toLocaleDateString("en-IN",{month:"short"})}</small></div><div><span>{item.title}</span><small>{item.accountName} · {item.dueDate}</small></div><b className="expense">{money(item.amountMinor,item.currency)}</b></div>)}{reminders.length===0&&<div className="empty-state"><b>No upcoming payments</b><p>Add a recurring rule or loan schedule to see its next due date.</p></div>}</div></article><article className="panel"><div className="panel-head"><div><p className="eyebrow">RECURRING RULES</p><h3>Scheduled manually</h3></div><button className="primary"onClick={()=>setModal("recurring")}disabled={!accounts.length}>Add rule</button></div><div className="account-list">{recurringRules.map(rule=><div className="account-row"key={rule.id}><div className="account-icon"><span>↻</span></div><div className="account-row-main"><b>{rule.transaction_type==="expense"?"Recurring expense":"Recurring income"}</b><span>{accounts.find(account=>account.id===rule.account_id)?.name||"Account"} · {rule.frequency}</span></div><span className="status-pill">{rule.next_occurrence}</span><b className="account-row-balance">{money(rule.amount_minor,rule.currency)}</b></div>)}{recurringRules.length===0&&<div className="empty-state"><b>No recurring rules</b><p>Create a schedule. Transactions still require manual confirmation.</p></div>}</div></article></section>
+        <p className="chart-footnote">Paid/overdue state, snoozing and push notifications are not available in the current API. Card due amounts are ledger-balance estimates, not issuer statement amounts.</p>
+      </section>}
+      {!loading&&page==="Insights"&&<section className="insights-workspace"><div className="insight-banner panel"><div><p className="eyebrow">FINANCIAL INTELLIGENCE</p><h3>Signals from your posted activity</h3><p>These deterministic insights are calculated from ledger transactions and budgets. They are not AI-generated advice or forecasts.</p></div></div><section className="insights-list">{insights.map((insight,index)=><article className="panel insight-item"key={`${insight.type}-${index}`}><span className={`insight-severity ${insight.severity}`}>{insight.severity==="warning"?"Review":"Information"}</span><h3>{insight.title}</h3><p>{insight.description}</p></article>)}{insights.length===0&&<div className="empty-state panel"><b>No insights available</b><p>Posted activity and active budgets will generate relevant signals.</p></div>}</section></section>}
+      {!loading&&page==="More"&&<><section className="more-grid"><button onClick={()=>setPage("Reports")}><span className="more-icon">↗</span><small>REPORTS</small><b>Analytics</b><p>Explore trends and category spending.</p></button><button onClick={()=>setPage("Accounts")}><span className="more-icon">◫</span><small>ACCOUNTS</small><b>Balances</b><p>Review linked and manually tracked accounts.</p></button><button onClick={()=>{setSelectedCategory(null);setPage("Transactions")}}><span className="more-icon">↔</span><small>ACTIVITY</small><b>Transactions</b><p>Search and review your transaction history.</p></button><button onClick={()=>setPage("Budgets")}><span className="more-icon">◔</span><small>PLANNING</small><b>Budgets</b><p>Check spending limits and budget health.</p></button><button onClick={()=>setPage("Income")}><span className="more-icon">＋</span><small>CASH FLOW</small><b>Income</b><p>Review actual posted income.</p></button><button onClick={()=>setPage("Cards")}><span className="more-icon">▭</span><small>CREDIT</small><b>Cards</b><p>Track card limits and ledger balances.</p></button><button onClick={()=>setPage("Loans")}><span className="more-icon">↘</span><small>LIABILITIES</small><b>Loans</b><p>Review loan balances and installments.</p></button><button onClick={()=>setPage("Bills")}><span className="more-icon">◷</span><small>REMINDERS</small><b>Bills</b><p>Review upcoming recurring payments.</p></button><button onClick={()=>setPage("Insights")}><span className="more-icon">✦</span><small>ANALYSIS</small><b>Insights</b><p>See deterministic insights from posted data.</p></button></section><section className="panel appearance-panel"><div><p className="eyebrow">PREFERENCES</p><h3>Appearance</h3><p className="muted">Choose the theme that feels right for your workspace.</p></div><button className="secondary theme-toggle"onClick={()=>setTheme(value=>value==="light"?"dark":"light")}aria-label={`Switch to ${theme==="light"?"dark":"light"} theme`}><span>{theme==="light"?"☾":"☼"}</span>{theme==="light"?"Switch to dark theme":"Switch to light theme"}</button></section><CategoryManagement categories={categories}onSaved={()=>void refresh()}/><AccountSecurity/></>}
+    </main>
+    {modal&&<Modal mode={modal}accounts={accounts}categories={categories}onClose={()=>setModal(null)}onSaved={()=>{setModal(null);void refresh()}}/>}
+    {selectedTransaction&&<div className="modal-backdrop"onClick={()=>setSelectedTransaction(null)}><section className="transaction-detail"role="dialog"aria-modal="true"aria-labelledby="transaction-detail-title"onClick={event=>event.stopPropagation()}><div className="modal-title"><div><p className="eyebrow">TRANSACTION DETAILS</p><h2 id="transaction-detail-title">{selectedTransaction.description||selectedTransaction.transaction_type}</h2></div><button type="button"className="icon-button"onClick={()=>setSelectedTransaction(null)}aria-label="Close transaction details">×</button></div><div className="transaction-detail-amount"><div className={`merchant-icon ${selectedTransaction.transaction_type}`}>{merchantInitials(selectedTransaction)}</div><b className={selectedTransaction.transaction_type==="income"?"income":"expense"}>{selectedTransaction.transaction_type==="expense"?"−":"+"}{money(selectedTransaction.amount_minor,selectedTransaction.currency)}</b></div><dl><div><dt>Type</dt><dd>{selectedTransaction.transaction_type}</dd></div><div><dt>Account</dt><dd>{selectedTransaction.account_name}</dd></div><div><dt>Category</dt><dd>{selectedTransaction.category_name||"Uncategorized"}</dd></div><div><dt>Date</dt><dd>{new Date(selectedTransaction.transaction_at).toLocaleString("en-IN")}</dd></div><div><dt>Status</dt><dd><span className={`status-pill ${selectedTransaction.status}`}>{selectedTransaction.status}</span></dd></div></dl><p className="muted">Transaction editing is not available in the current API.</p></section></div>}
   </div>;
 }
 
-function BudgetEditModal({ budget, categories, onClose, onSaved }: {
-  budget: Budget;
-  categories: Category[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [name, setName] = useState(budget.name);
-  const [limit, setLimit] = useState(String(budget.total_limit_minor / 100));
-  const [startDate, setStartDate] = useState(budget.start_date);
-  const [endDate, setEndDate] = useState(budget.end_date);
-  const [allocations, setAllocations] = useState<BudgetAllocation[]>([]);
-  const [error, setError] = useState("");
-  const [detailError, setDetailError] = useState("");
-  const [detailLoadCount, setDetailLoadCount] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    setLoading(true);
-    setDetailError("");
-    api<{ categoryAllocations: Array<{ category_id: string; limit_minor: number }> }>(`/api/v1/budgets/${budget.id}`)
-      .then((detail) => setAllocations(detail.categoryAllocations.map((item) => ({
-        categoryId: item.category_id,
-        limitMinor: Number(item.limit_minor),
-      }))))
-      .catch((cause) => setDetailError(cause instanceof Error ? cause.message : "Could not load budget details."))
-      .finally(() => setLoading(false));
-  }, [budget.id, detailLoadCount]);
-
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setError("");
-    try {
-      await api(`/api/v1/budgets/${budget.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          name,
-          totalLimitMinor: Math.round(Number(limit) * 100),
-          startDate,
-          endDate,
-          categoryAllocations: allocations,
-        }),
-      });
-      onSaved();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not update budget.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return <div className="backdrop" role="dialog" aria-modal="true">
-    <form className="card modal" onSubmit={submit}>
-      <h2>Edit budget</h2>
-      <label>Budget name<input value={name} onChange={(event) => setName(event.target.value)} required /></label>
-      <label>Limit ({budget.currency})<input type="number" min="0.01" step="0.01" value={limit} onChange={(event) => setLimit(event.target.value)} required /></label>
-      <label>Start date<input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} required /></label>
-      <label>End date<input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} required /></label>
-      <fieldset className="budget-allocations">
-        <legend>Category allocations</legend>
-        <p className="muted">Leave all categories unchecked to track every expense.</p>
-        {categories.filter((category) => category.category_type === "expense").map((category) => {
-          const allocation = allocations.find((item) => item.categoryId === category.id);
-          return <div className="allocation-row" key={category.id}>
-            <label className="allocation-toggle">
-              <input type="checkbox" checked={Boolean(allocation)} onChange={(event) => setAllocations((current) => event.target.checked
-                ? [...current, { categoryId: category.id, limitMinor: 0 }]
-                : current.filter((item) => item.categoryId !== category.id))} />
-              {category.name}
-            </label>
-            {allocation && <label className="allocation-limit">Limit ({budget.currency})
-              <input type="number" min="0.01" step="0.01" required value={allocation.limitMinor ? allocation.limitMinor / 100 : ""}
-                onChange={(event) => setAllocations((current) => current.map((item) => item.categoryId === category.id
-                  ? { ...item, limitMinor: Math.round(Number(event.target.value) * 100) }
-                  : item))} />
-            </label>}
-          </div>;
-        })}
-      </fieldset>
-      {detailError && <p className="error" role="alert">{detailError} <button type="button" className="text" onClick={() => setDetailLoadCount((count) => count + 1)}>Retry</button></p>}
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="modal-actions"><button type="button" className="text" onClick={onClose}>Cancel</button><button type="submit" className="primary" disabled={loading || saving || Boolean(detailError)}>{loading ? "Loading..." : saving ? "Saving..." : "Save budget"}</button></div>
-    </form>
-  </div>;
-}
-
-function EditTransactionModal({ transaction, categories, onClose, onSaved }: {
-  transaction: Transaction;
-  categories: Category[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [description, setDescription] = useState(transaction.description ?? "");
-  const [categoryId, setCategoryId] = useState(transaction.category_id ?? "");
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setError("");
-    try {
-      await api(`/api/v1/transactions/${transaction.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          description: description.trim() || null,
-          categoryId: categoryId || null,
-        }),
-      });
-      onSaved();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save transaction details.");
-    } finally {
-      setSaving(false);
-    }
-  };
-  const options = categories.filter((category) => category.category_type === transaction.transaction_type);
-  return <div className="backdrop" role="dialog" aria-modal="true">
-    <form className="card modal" onSubmit={submit}>
-      <h2>Edit transaction details</h2>
-      <p className="muted">Posted amounts and dates cannot be changed here. Financial corrections require a reversal.</p>
-      <label>Description<input value={description} maxLength={500} onChange={(event) => setDescription(event.target.value)} /></label>
-      <label>Category<select value={categoryId} onChange={(event) => setCategoryId(event.target.value)}>
-        <option value="">Uncategorized</option>
-        {options.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
-      </select></label>
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="modal-actions"><button type="button" className="text" onClick={onClose}>Cancel</button><button type="submit" className="primary" disabled={saving}>{saving ? "Saving..." : "Save details"}</button></div>
-    </form>
-  </div>;
-}
-
-function FeaturePlaceholder({ name }: { name: string }) {
-  return <section className="card empty"><h2>{name}</h2><p>Use the API endpoints below to complete this module. Basic account and transaction workflows are ready.</p></section>;
-}
-
-function CreditCardActionModal({ card, mode, accounts, categories, onClose, onSaved }: {
-  card: Card;
-  mode: "purchase" | "payment";
-  accounts: Account[];
-  categories: Category[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const paymentAccounts = accounts.filter((account) =>
-    ["bank", "cash"].includes(account.account_type) && account.currency === card.currency);
-  const [amount, setAmount] = useState("");
-  const [description, setDescription] = useState("");
-  const [categoryId, setCategoryId] = useState("");
-  const [paymentAccountId, setPaymentAccountId] = useState(
-    paymentAccounts.find((account) => account.id === card.linked_payment_account_id)?.id ?? paymentAccounts[0]?.id ?? "",
-  );
-  const [error, setError] = useState("");
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError("");
-    try {
-      if (mode === "purchase") {
-        await api("/api/v1/transactions", {
-          method: "POST",
-          body: JSON.stringify({
-            transactionType: "expense",
-            amountMinor: Math.round(Number(amount) * 100),
-            currency: card.currency,
-            accountId: card.account_id,
-            ...(categoryId ? { categoryId } : {}),
-            description,
-            transactionAt: new Date().toISOString(),
-            idempotencyKey: crypto.randomUUID(),
-          }),
-        });
-      } else {
-        await api(`/api/v1/credit-cards/${card.id}/payment`, {
-          method: "POST",
-          body: JSON.stringify({
-            paymentAccountId,
-            amountMinor: Math.round(Number(amount) * 100),
-            paymentAt: new Date().toISOString(),
-            idempotencyKey: crypto.randomUUID(),
-          }),
-        });
-      }
-      onSaved();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save credit card activity.");
-    }
-  };
-  return <div className="backdrop" role="dialog" aria-modal="true">
-    <form className="card modal" onSubmit={submit}>
-      <h2>{mode === "purchase" ? "Record card purchase" : "Pay credit card bill"}</h2>
-      <p className="muted">{card.card_name} · outstanding {money(card.outstanding_minor, card.currency)}</p>
-      {mode === "purchase" ? <>
-        <label>Category<select value={categoryId} onChange={(event) => setCategoryId(event.target.value)}>
-          <option value="">Uncategorized</option>
-          {categories.filter((category) => category.category_type === "expense").map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
-        </select></label>
-        <label>Description<input value={description} maxLength={500} onChange={(event) => setDescription(event.target.value)} /></label>
-      </> : <label>Pay from<select value={paymentAccountId} onChange={(event) => setPaymentAccountId(event.target.value)} required>
-        {paymentAccounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
-      </select></label>}
-      <label>Amount ({card.currency})<input type="number" min="0.01" step="0.01" max={mode === "payment" ? card.outstanding_minor / 100 : undefined} value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
-      {mode === "payment" && paymentAccounts.length === 0 && <p className="error">Add an active bank or cash account in {card.currency} before recording a payment.</p>}
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="modal-actions"><button type="button" className="text" onClick={onClose}>Cancel</button><button type="submit" className="primary" disabled={mode === "payment" && paymentAccounts.length === 0}>Save</button></div>
-    </form>
-  </div>;
-}
-
-function Modal({ mode, accounts, categories, onClose, onSaved }: {
-  mode: "account" | "transaction" | "transfer" | "budget" | "loan" | "card" | "recurring" | "shared";
-  accounts: Account[];
-  categories: Category[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [name, setName] = useState("");
-  const [accountType, setAccountType] = useState("bank");
-  const [accountId, setAccountId] = useState(accounts[0]?.id ?? "");
-  const [toAccountId, setToAccountId] = useState(accounts[1]?.id ?? "");
-  const [type, setType] = useState("expense");
-  const [categoryId, setCategoryId] = useState("");
-  const [budgetAllocations, setBudgetAllocations] = useState<Array<{ categoryId: string; limitMinor: number }>>([]);
-  const [amount, setAmount] = useState("");
-  const [description, setDescription] = useState("");
-  const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
-  const [endDate, setEndDate] = useState(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).toISOString().slice(0, 10));
-  const [lender, setLender] = useState("");
-  const [interest, setInterest] = useState("0");
-  const [cardIssuer, setCardIssuer] = useState("");
-  const [limit, setLimit] = useState("");
-  const [statementDay, setStatementDay] = useState("");
-  const [dueDay, setDueDay] = useState("");
-  const [linkedPaymentAccountId, setLinkedPaymentAccountId] = useState("");
-  const [frequency, setFrequency] = useState("monthly");
-  const [intervalValue, setIntervalValue] = useState("1");
-  const [recurrenceEndDate, setRecurrenceEndDate] = useState("");
-  const [participantNames, setParticipantNames] = useState("You, Alex");
-  const [suggestedCategory, setSuggestedCategory] = useState<{ categoryId: string; categoryName: string; confidence: number } | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (mode !== "transaction" || type !== "expense" || description.trim().length < 3) {
-      setSuggestedCategory(null);
-      return;
-    }
-    const timeout = window.setTimeout(() => {
-      api<{ suggestion: { categoryId: string; categoryName: string; confidence: number } | null }>(
-        `/api/v1/categories/suggestions?transactionType=${encodeURIComponent(type)}&description=${encodeURIComponent(description)}`,
-      ).then((data) => setSuggestedCategory(data.suggestion))
-        .catch(() => setSuggestedCategory(null));
-    }, 250);
-    return () => window.clearTimeout(timeout);
-  }, [mode, type, description]);
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError("");
-    try {
-      if (mode === "account") {
-        await api<{ id: string }>("/api/v1/accounts", {
-          method: "POST",
-          body: JSON.stringify({
-            name,
-            accountType,
-            currency: "INR",
-            openingDate: new Date().toISOString(),
-            ...(Number(amount) !== 0 ? { openingBalanceMinor: Math.round(Number(amount) * 100) } : {}),
-          }),
-        });
-      } else if (mode === "transaction") {
-        if (categoryId && description.trim()) {
-          await api("/api/v1/categories/learn", {
-            method: "POST",
-            body: JSON.stringify({
-              merchant: description,
-              categoryId,
-              matchType: "contains",
-            }),
-          }).catch(() => undefined);
-        }
-        await api("/api/v1/transactions", {
-          method: "POST",
-          body: JSON.stringify({
-            transactionType: type,
-            amountMinor: Math.round(Number(amount) * 100),
-            currency: "INR",
-            accountId,
-            ...(categoryId ? { categoryId } : {}),
-            description,
-            transactionAt: new Date().toISOString(),
-            idempotencyKey: crypto.randomUUID(),
-          }),
-        });
-      } else if (mode === "shared") {
-        const names = participantNames.split(",").map((name)=>name.trim()).filter(Boolean);
-        if (names.length < 2) throw new Error("Add at least two participants.");
-        await api("/api/v1/shared-expenses", {
-          method:"POST",
-          body:JSON.stringify({
-            title:name || description || "Shared expense",
-            amountMinor:Math.round(Number(amount)*100),
-            currency:"INR",
-            expenseDate:startDate,
-            accountId:accountId || undefined,
-            categoryId:categoryId || undefined,
-            participants:names.map((participantName)=>({name:participantName})),
-          }),
-        });
-      } else if (mode === "recurring") {
-        await api("/api/v1/recurring-rules", {
-          method: "POST",
-          body: JSON.stringify({
-            transactionType: type,
-            amountMinor: Math.round(Number(amount) * 100),
-            currency: accounts.find((account) => account.id === accountId)?.currency ?? "INR",
-            accountId,
-            ...(categoryId ? { categoryId } : {}),
-            frequency,
-            intervalValue: Number(intervalValue),
-            startDate,
-            ...(recurrenceEndDate ? { endDate: recurrenceEndDate } : {}),
-            autoPostPolicy: "manual_confirmation",
-          }),
-        });
-      } else if (mode === "transfer") {
-        await api("/api/v1/transfers", {
-          method: "POST",
-          body: JSON.stringify({
-            fromAccountId: accountId,
-            toAccountId,
-            amountMinor: Math.round(Number(amount) * 100),
-            currency: "INR",
-            description,
-            idempotencyKey: crypto.randomUUID(),
-          }),
-        });
-      } else if (mode === "budget") {
-        await api("/api/v1/budgets", {
-          method: "POST",
-          body: JSON.stringify({
-            name,
-            periodType: "monthly",
-            startDate,
-            endDate,
-            totalLimitMinor: Math.round(Number(amount) * 100),
-            currency: "INR",
-            categoryAllocations: budgetAllocations,
-          }),
-        });
-      } else if (mode === "loan") {
-        await api("/api/v1/loans", {
-          method: "POST",
-          body: JSON.stringify({
-            accountId,
-            lenderName: lender,
-            loanType: "personal",
-            originalPrincipalMinor: Math.round(Number(amount) * 100),
-            interestRate: interest,
-            startDate,
-            tenureMonths: 12,
-          }),
-        });
-      } else if (mode === "card") {
-        await api("/api/v1/credit-cards", {
-          method: "POST",
-          body: JSON.stringify({
-            accountId,
-            issuer: cardIssuer,
-            cardName: name,
-            creditLimitMinor: Math.round(Number(limit) * 100),
-            ...(statementDay ? { statementDay: Number(statementDay) } : {}),
-            ...(dueDay ? { dueDay: Number(dueDay) } : {}),
-            ...(linkedPaymentAccountId ? { linkedPaymentAccountId } : {}),
-          }),
-        });
-      }
-      onSaved();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Save failed");
-    }
-  };
-  return (
-    <div className="backdrop" role="dialog" aria-modal="true">
-      <form className="card modal" onSubmit={submit}>
-        <h2>{mode === "account" ? "Add account" : mode === "transaction" ? "Add transaction" : mode === "transfer" ? "Transfer money" : mode === "shared" ? "Add shared expense" : mode === "recurring" ? "Add recurring rule" : `Add ${mode}`}</h2>
-        {mode === "account" ? <>
-          <label>Account name<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
-          <label>Account type<select value={accountType} onChange={(e) => setAccountType(e.target.value)}><option value="bank">Bank</option><option value="cash">Cash</option><option value="credit_card">Credit card</option><option value="loan">Loan</option><option value="investment">Investment</option></select></label>
-          <label>Opening balance (₹)<input type="number" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} /></label>
-        </> : mode === "transaction" ? <>
-          <label>Transaction type<select value={type} onChange={(e) => setType(e.target.value)}><option value="expense">Expense</option><option value="income">Income</option></select></label>
-          <label>Account<select value={accountId} onChange={(e) => setAccountId(e.target.value)}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-          <label>Category<select value={categoryId} onChange={(e) => setCategoryId(e.target.value)}><option value="">Uncategorized</option>{categories.filter((category) => category.category_type === type).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
-          <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required /></label>
-          <label>Description<input value={description} onChange={(e) => setDescription(e.target.value)} /></label>
-          {suggestedCategory && !categoryId && <p className="suggestion">
-            Smart suggestion: {suggestedCategory.categoryName}
-            <button type="button" className="text" onClick={() => setCategoryId(suggestedCategory.categoryId)}>Use suggestion</button>
-          </p>}
-        </> : mode === "shared" ? <>
-          <label>Title<input value={name} onChange={(e)=>setName(e.target.value)} placeholder="Dinner, trip, groceries" required /></label>
-          <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e)=>setAmount(e.target.value)} required /></label>
-          <label>Date<input type="date" value={startDate} onChange={(e)=>setStartDate(e.target.value)} required /></label>
-          <label>Participants (comma separated)<input value={participantNames} onChange={(e)=>setParticipantNames(e.target.value)} required /></label>
-          <label>Category<select value={categoryId} onChange={(e)=>setCategoryId(e.target.value)}><option value="">Uncategorized</option>{categories.filter((category)=>category.category_type==="expense").map((category)=><option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
-          <label>Account (optional)<select value={accountId} onChange={(e)=>setAccountId(e.target.value)}><option value="">No account</option>{accounts.map((account)=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-        </> : mode === "recurring" ? <>
-          <p className="muted">This creates a reminder rule only. Confirm each occurrence before it posts to your ledger.</p>
-          <label>Transaction type<select value={type} onChange={(event) => setType(event.target.value)}><option value="expense">Expense</option><option value="income">Income</option></select></label>
-          <label>Account<select value={accountId} onChange={(event) => setAccountId(event.target.value)} required>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-          <label>Category<select value={categoryId} onChange={(event) => setCategoryId(event.target.value)}><option value="">Uncategorized</option>{categories.filter((category) => category.category_type === type).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
-          <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} required /></label>
-          <label>Frequency<select value={frequency} onChange={(event) => setFrequency(event.target.value)}><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label>
-          <label>Every N periods<input type="number" min="1" step="1" value={intervalValue} onChange={(event) => setIntervalValue(event.target.value)} required /></label>
-          <label>Start date<input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} required /></label>
-          <label>End date (optional)<input type="date" value={recurrenceEndDate} onChange={(event) => setRecurrenceEndDate(event.target.value)} /></label>
-        </> : mode === "transfer" ? <>
-          <label>From<select value={accountId} onChange={(e) => setAccountId(e.target.value)}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-          <label>To<select value={toAccountId} onChange={(e) => setToAccountId(e.target.value)}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-          <label>Amount (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required /></label>
-          <label>Description<input value={description} onChange={(e) => setDescription(e.target.value)} /></label>
-        </> : mode === "budget" ? <>
-          <label>Budget name<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
-          <label>Limit (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required /></label>
-          <fieldset className="budget-allocations">
-            <legend>Optional category allocations</legend>
-            <p className="muted">Leave all categories unchecked to track every expense.</p>
-            {categories.filter((category) => category.category_type === "expense").map((category) => {
-              const allocation = budgetAllocations.find((item) => item.categoryId === category.id);
-              return <div className="allocation-row" key={category.id}>
-                <label className="allocation-toggle">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(allocation)}
-                    onChange={(event) => setBudgetAllocations((current) => event.target.checked
-                      ? [...current, { categoryId: category.id, limitMinor: 0 }]
-                      : current.filter((item) => item.categoryId !== category.id))}
-                  />
-                  {category.name}
-                </label>
-                {allocation && <label className="allocation-limit">Limit (₹)
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={allocation.limitMinor ? allocation.limitMinor / 100 : ""}
-                    onChange={(event) => setBudgetAllocations((current) => current.map((item) =>
-                      item.categoryId === category.id
-                        ? { ...item, limitMinor: Math.round(Number(event.target.value) * 100) }
-                        : item))}
-                    required
-                  />
-                </label>}
-              </div>;
-            })}
-          </fieldset>
-          <label>Start date<input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} required /></label>
-          <label>End date<input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} required /></label>
-        </> : mode === "loan" ? <>
-          <label>Lender<input value={lender} onChange={(e) => setLender(e.target.value)} required /></label>
-          <label>Loan liability account<select value={accountId} onChange={(e) => setAccountId(e.target.value)}>{accounts.filter((account) => account.account_type === "loan").map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-          <label>Principal (₹)<input type="number" min="0.01" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required /></label>
-          <label>Interest rate (%)<input type="number" min="0" step="0.01" value={interest} onChange={(e) => setInterest(e.target.value)} /></label>
-          <label>Start date<input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} required /></label>
-        </> : <>
-          <label>Card name<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
-          <label>Issuer<input value={cardIssuer} onChange={(e) => setCardIssuer(e.target.value)} /></label>
-          <label>Credit card account<select value={accountId} onChange={(e) => setAccountId(e.target.value)}>{accounts.filter((account) => account.account_type === "credit_card").map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
-          <label>Credit limit (₹)<input type="number" min="0" step="0.01" value={limit} onChange={(e) => setLimit(e.target.value)} required /></label>
-          <label>Statement day<input type="number" min="1" max="31" value={statementDay} onChange={(e) => setStatementDay(e.target.value)} /></label>
-          <label>Payment due day<input type="number" min="1" max="31" value={dueDay} onChange={(e) => setDueDay(e.target.value)} /></label>
-          <label>Default payment account<select value={linkedPaymentAccountId} onChange={(e) => setLinkedPaymentAccountId(e.target.value)}>
-            <option value="">No default</option>
-            {accounts.filter((account) => ["bank", "cash"].includes(account.account_type) && account.currency === (accounts.find((item) => item.id === accountId)?.currency ?? "INR")).map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
-          </select></label>
-        </>}
-        {error && <p className="error">{error}</p>}
-        <div className="modal-actions"><button type="button" className="text" onClick={onClose}>Cancel</button><button type="submit" className="primary">Save</button></div>
-      </form>
-    </div>
-  );
-}
-
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(<App/>);

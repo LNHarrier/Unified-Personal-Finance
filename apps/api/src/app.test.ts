@@ -1,959 +1,597 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, afterAll, describe, it, expect } from "vitest";
 import { randomUUID } from "node:crypto";
 
-process.env.DATABASE_URL = "file::memory:?cache=shared";
-process.env.JWT_SECRET = "integration-test-secret-that-is-long-enough";
+process.env.DATABASE_URL="file::memory:?cache=shared";
 
-const [{ buildApp }, { db }, { applySchema }] = await Promise.all([
-  import("./app.js"),
-  import("./db/client.js"),
-  import("./db/schema.js"),
-]);
+type TelemetryEvent={eventType:string;attributes:Record<string,string|number|boolean>};
+const telemetryEvents:TelemetryEvent[]=[];
+const telemetryExceptions:Array<{message:string;attributes:Record<string,string|number|boolean>}>= [];
+const {configureTelemetryAgent}=await import("./monitoring.js");
+const {validateProductionConfiguration}=await import("./config.js");
+const {db}=await import("./db.js");
+const {migrate}=await import("./schema.js");
+const testTelemetryAgent={
+  recordCustomEvent:(eventType:string,attributes:Record<string,string|number|boolean>)=>telemetryEvents.push({eventType,attributes}),
+  noticeError:(error:Error,attributes:Record<string,string|number|boolean>={})=>telemetryExceptions.push({message:error.message,attributes})
+};
+configureTelemetryAgent(testTelemetryAgent);
+const {createApp}=await import("./app.js");
+const app=await createApp();
 
-const app = buildApp();
+beforeAll(async()=>{await app.ready();});
+afterAll(async()=>{await app.close();});
 
-beforeAll(async () => {
-  await applySchema(db);
-  await app.ready();
-});
+async function createUserWithAccount(){
+  const email=`${randomUUID()}@example.com`;
+  const phoneNumber=`+1415${Math.floor(1000000+Math.random()*8999999)}`;
+  const password="SafePassword123!";
+  const registrationIp=`198.51.${Math.floor(Math.random()*256)}.${Math.floor(Math.random()*256)}`;
+  const registered=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:registrationIp,payload:{email,phoneNumber,displayName:"Test User",password}});
+  if(registered.statusCode!==201)throw new Error(`Test user registration failed: ${registered.statusCode}`);
+  const {token,user}=registered.json<{token:string;user:{id:string}}>();
+  const accountResponse=await app.inject({method:"POST",url:"/api/v1/accounts",headers:{authorization:`Bearer ${token}`},payload:{name:"Primary bank",accountType:"bank",currency:"INR",openingBalanceMinor:100000,ownershipConfirmed:true}});
+  const account=accountResponse.json<{id:string}>();
+  const categoriesResponse=await app.inject({method:"GET",url:"/api/v1/categories",headers:{authorization:`Bearer ${token}`}});
+  const categories=categoriesResponse.json<{items:Array<{id:string;name:string;category_type:string}>}>().items;
+  return {token,userId:user.id,email,phoneNumber,password,accountId:account.id,categories};
+}
 
-afterAll(async () => {
-  await app.close();
-  db.close();
-});
-
-describe("API financial flow", () => {
-  it("enables foreign-key enforcement before applying migrations", async () => {
-    const result = await db.execute("PRAGMA foreign_keys");
-    expect(Number(result.rows[0]?.foreign_keys)).toBe(1);
+describe("Finova API",()=>{
+  it("requires secure production authentication and database configuration",()=>{
+    const valid={NODE_ENV:"production",DATABASE_URL:"libsql://db.example.com",DATABASE_AUTH_TOKEN:"database-token",JWT_SECRET:"S".repeat(40),CORS_ORIGINS:"https://app.example.com"};
+    expect(()=>validateProductionConfiguration(valid)).not.toThrow();
+    expect(()=>validateProductionConfiguration({...valid,JWT_SECRET:undefined})).toThrow(/JWT_SECRET/);
+    expect(()=>validateProductionConfiguration({...valid,JWT_SECRET:"development-only-secret-change-before-production-32-chars"})).toThrow(/JWT_SECRET/);
+    expect(()=>validateProductionConfiguration({...valid,DATABASE_URL:"file:./data/finova.db"})).toThrow(/DATABASE_URL/);
+    expect(()=>validateProductionConfiguration({...valid,DATABASE_AUTH_TOKEN:""})).toThrow(/DATABASE_AUTH_TOKEN/);
+    expect(()=>validateProductionConfiguration({...valid,CORS_ORIGINS:"http://app.example.com"})).toThrow(/CORS_ORIGINS/);
   });
 
-  it("records the schema baseline migration only once", async () => {
-    await applySchema(db);
-    const result = await db.execute("SELECT version FROM schema_migrations");
-    expect(result.rows.map((row) => Number(row.version))).toEqual([1, 2, 3, 4, 5]);
+  it("registers, logs in, and creates an opening-balance account",async()=>{
+    const user=await createUserWithAccount();
+    expect(user.accountId).toBeTruthy();
+    const login=await app.inject({method:"POST",url:"/api/v1/auth/login",payload:{email:user.email.toUpperCase(),password:user.password}});
+    expect(login.statusCode).toBe(200);
+    const loginToken=login.json<{token:string}>().token;
+    const identity=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${loginToken}`}});
+    expect(identity.json<{user:{id:string}}>().user.id).toBe(user.userId);
   });
 
-  it("updates budget spending and import history as expenses are posted", async () => {
-    const email = `finance-${randomUUID()}@example.test`;
-    const registration = await app.inject({
-      method: "POST",
-      url: "/api/v1/auth/register",
-      payload: { email, displayName: "Integration Test", password: "SafePassphrase123!" },
-    });
+  it("registers with email, mobile and password without verifying ownership or creating financial accounts",async()=>{
+    const email=`${randomUUID()}@example.com`;
+    const phoneNumber=`+1415${Math.floor(1000000+Math.random()*8999999)}`;
+    const password="SafePassword123!";
+    const registration=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.20",payload:{email,phoneNumber,displayName:"Credential User",password}});
     expect(registration.statusCode).toBe(201);
-    const { token } = registration.json<{ token: string }>();
-    const authorization = { authorization: `Bearer ${token}` };
-
-    const accountResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/accounts",
-      headers: authorization,
-      payload: {
-        name: "Primary bank",
-        accountType: "bank",
-        currency: "INR",
-        openingBalanceMinor: 3_500_000,
-      },
-    });
-    expect(accountResponse.statusCode).toBe(201);
-    const account = accountResponse.json<{ id: string }>();
-
-    const today = new Date().toISOString().slice(0, 10);
-    const budgetResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/budgets",
-      headers: authorization,
-      payload: {
-        name: "Monthly essentials",
-        periodType: "monthly",
-        startDate: today,
-        endDate: today,
-        totalLimitMinor: 100_000,
-        currency: "INR",
-      },
-    });
-    expect(budgetResponse.statusCode).toBe(201);
-    const overallBudget = budgetResponse.json<{ id: string }>();
-
-    const categoryResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/categories",
-      headers: authorization,
-      payload: { name: "Groceries", categoryType: "expense" },
-    });
-    expect(categoryResponse.statusCode).toBe(201);
-    const category = categoryResponse.json<{ id: string }>();
-    const learnRule = await app.inject({
-      method: "POST",
-      url: "/api/v1/categories/learn",
-      headers: authorization,
-      payload: {
-        merchant: "Fresh Mart",
-        categoryId: category.id,
-        matchType: "contains",
-      },
-    });
-    expect(learnRule.statusCode).toBe(201);
-    const suggestion = await app.inject({
-      method: "GET",
-      url: "/api/v1/categories/suggestions?transactionType=expense&description=Payment%20at%20Fresh%20Mart",
-      headers: authorization,
-    });
-    expect(suggestion.statusCode).toBe(200);
-    expect(suggestion.json<{ suggestion: { categoryId: string; categoryName: string; confidence: number } }>().suggestion)
-      .toMatchObject({ categoryId: category.id, categoryName: "Groceries", confidence: 100 });
-    const sharedExpense = await app.inject({
-      method:"POST",
-      url:"/api/v1/shared-expenses",
-      headers:authorization,
-      payload:{
-        title:"Dinner split",
-        amountMinor:3000,
-        currency:"INR",
-        expenseDate:today,
-        accountId:account.id,
-        categoryId:category.id,
-        participants:[{name:"You"},{name:"Alex"}],
-      },
-    });
-    expect(sharedExpense.statusCode).toBe(201);
-    const shared = sharedExpense.json<{id:string;participantShares:number[]}>()
-    expect(shared.participantShares).toEqual([1500,1500]);
-    const settle = await app.inject({
-      method:"POST",
-      url:`/api/v1/shared-expenses/${shared.id}/settle`,
-      headers:authorization,
-      payload:{participantName:"Alex",amountMinor:1500},
-    });
-    expect(settle.statusCode).toBe(200);
-    const recurringResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/recurring-rules",
-      headers: authorization,
-      payload: {
-        transactionType: "expense",
-        amountMinor: 5_000,
-        currency: "INR",
-        accountId: account.id,
-        categoryId: category.id,
-        frequency: "monthly",
-        intervalValue: 1,
-        startDate: today,
-      },
-    });
-    expect(recurringResponse.statusCode).toBe(201);
-    const recurringRule = recurringResponse.json<{ id: string }>();
-    const recurringRules = await app.inject({
-      method: "GET",
-      url: "/api/v1/recurring-rules",
-      headers: authorization,
-    });
-    expect(recurringRules.json<{ items: Array<{ id: string; auto_post_policy: string }> }>().items)
-      .toContainEqual(expect.objectContaining({ id: recurringRule.id, auto_post_policy: "manual_confirmation" }));
-    const invalidRecurringRule = await app.inject({
-      method: "POST",
-      url: "/api/v1/recurring-rules",
-      headers: authorization,
-      payload: {
-        transactionType: "income",
-        amountMinor: 5_000,
-        currency: "INR",
-        accountId: account.id,
-        categoryId: category.id,
-        frequency: "monthly",
-        startDate: today,
-      },
-    });
-    expect(invalidRecurringRule.statusCode).toBe(400);
-    const categoryBudgetResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/budgets",
-      headers: authorization,
-      payload: {
-        name: "Food budget",
-        periodType: "monthly",
-        startDate: today,
-        endDate: today,
-        totalLimitMinor: 50_000,
-        currency: "INR",
-        categoryAllocations: [{ categoryId: category.id, limitMinor: 20_000 }],
-      },
-    });
-    expect(categoryBudgetResponse.statusCode).toBe(201);
-    const categoryBudget = categoryBudgetResponse.json<{ id: string }>();
-    const budgetDetail = await app.inject({
-      method: "GET",
-      url: `/api/v1/budgets/${overallBudget.id}`,
-      headers: authorization,
-    });
-    expect(budgetDetail.json<{ budget: { name: string } }>().budget.name).toBe("Monthly essentials");
-    const budgetUpdate = await app.inject({
-      method: "PATCH",
-      url: `/api/v1/budgets/${overallBudget.id}`,
-      headers: authorization,
-      payload: { name: "Essentials revised", totalLimitMinor: 120_000 },
-    });
-    expect(budgetUpdate.statusCode).toBe(200);
-    const invalidBudgetUpdate = await app.inject({
-      method: "PATCH",
-      url: `/api/v1/budgets/${categoryBudget.id}`,
-      headers: authorization,
-      payload: { totalLimitMinor: 10_000 },
-    });
-    expect(invalidBudgetUpdate.statusCode).toBe(400);
-    const categoryBudgetUpdate = await app.inject({
-      method: "PATCH",
-      url: `/api/v1/budgets/${categoryBudget.id}`,
-      headers: authorization,
-      payload: {
-        totalLimitMinor: 55_000,
-        categoryAllocations: [{ categoryId: category.id, limitMinor: 20_000 }],
-      },
-    });
-    expect(categoryBudgetUpdate.statusCode).toBe(200);
-    const invalidAllocation = await app.inject({
-      method: "POST",
-      url: "/api/v1/budgets",
-      headers: authorization,
-      payload: {
-        name: "Invalid budget",
-        periodType: "monthly",
-        startDate: today,
-        endDate: today,
-        totalLimitMinor: 10_000,
-        currency: "INR",
-        categoryAllocations: [{ categoryId: category.id, limitMinor: 10_001 }],
-      },
-    });
-    expect(invalidAllocation.statusCode).toBe(400);
-
-    const payload = {
-      transactionType: "expense",
-      amountMinor: 25_000,
-      currency: "INR",
-      accountId: account.id,
-      categoryId: category.id,
-      description: "Groceries",
-      idempotencyKey: `expense-${randomUUID()}`,
-    };
-    const responses = await Promise.all([
-      app.inject({ method: "POST", url: "/api/v1/transactions", headers: authorization, payload }),
-      app.inject({ method: "POST", url: "/api/v1/transactions", headers: authorization, payload }),
-    ]);
-
-    expect(responses.map((response) => response.statusCode).sort()).toEqual([200, 201]);
-    expect(responses.map((response) => response.json<{ duplicate: boolean }>().duplicate).sort()).toEqual([false, true]);
-
-    const balance = await app.inject({
-      method: "GET",
-      url: `/api/v1/accounts/${account.id}/balance`,
-      headers: authorization,
-    });
-    expect(balance.statusCode).toBe(200);
-    expect(balance.json<{ balanceMinor: number }>().balanceMinor).toBe(3_475_000);
-    const filteredTransactions = await app.inject({
-      method: "GET",
-      url: `/api/v1/transactions?search=250.00&transactionType=expense&accountId=${account.id}&from=${today}&to=${today}&sort=highest`,
-      headers: authorization,
-    });
-    expect(filteredTransactions.json<{ items: Array<{ id: string }> }>().items.map((item) => item.id))
-      .toEqual([responses.find((response) => response.statusCode === 201)!.json<{ id: string }>().id]);
-    const report = await app.inject({
-      method: "GET",
-      url: `/api/v1/reports/summary?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(report.json<{ incomeMinor: number; expenseMinor: number }>())
-      .toMatchObject({ incomeMinor: 0, expenseMinor: 25_000 });
-    const expenseReport = await app.inject({
-      method: "GET",
-      url: `/api/v1/reports/expenses?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(expenseReport.json<{ items: Array<{ amount_minor: number }> }>().items)
-      .toContainEqual(expect.objectContaining({ amount_minor: 25_000 }));
-    const categoryReport = await app.inject({
-      method: "GET",
-      url: `/api/v1/reports/categories?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(categoryReport.json<{ items: Array<{ category_name: string; amount_minor: number; currency: string }> }>().items)
-      .toContainEqual(expect.objectContaining({ category_name: "Groceries", amount_minor: 25_000, currency: "INR" }));
-    const cashFlowReport = await app.inject({
-      method: "GET",
-      url: `/api/v1/reports/cash-flow?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(cashFlowReport.json<{ items: Array<{ expense_minor: number; net_minor: number; currency: string }> }>().items)
-      .toContainEqual(expect.objectContaining({ expense_minor: 25_000, net_minor: -25_000, currency: "INR" }));
-    const invalidReportRange = await app.inject({
-      method: "GET",
-      url: `/api/v1/reports/income?from=${today}&to=2020-01-01`,
-      headers: authorization,
-    });
-    expect(invalidReportRange.statusCode).toBe(400);
-    const insights = await app.inject({
-      method: "GET",
-      url: `/api/v1/reports/insights?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(insights.statusCode).toBe(200);
-    expect(insights.json<{ expenseMinor: number; expenseChangePercent: number; alerts: unknown[] }>())
-      .toMatchObject({
-        expenseMinor: expect.any(Number),
-        expenseChangePercent: expect.any(Number),
-        alerts: expect.any(Array),
-      });
-    const subscriptions = await app.inject({
-      method:"GET",
-      url:"/api/v1/reports/subscriptions",
-      headers:authorization,
-    });
-    expect(subscriptions.statusCode).toBe(200);
-    expect(subscriptions.json<{items:unknown[]}>()).toMatchObject({ items: expect.any(Array) });
-
-    const budgetList = await app.inject({
-      method: "GET",
-      url: "/api/v1/budgets",
-      headers: authorization,
-    });
-    const listedBudgets = budgetList.json<{ items: Array<{ id: string; spent_minor: number; category_names?: string }> }>().items;
-    expect(listedBudgets.find((budget) => budget.id === overallBudget.id)?.spent_minor).toBe(25_000);
-    expect(listedBudgets.find((budget) => budget.id === categoryBudget.id))
-      .toMatchObject({ spent_minor: 25_000, category_names: "Groceries" });
-
-    const importPayload = {
-      accountId: account.id,
-      fileName: "statement.csv",
-      fileType: "csv",
-      fileHash: randomUUID(),
-      rows: [
-        {
-          rowNumber: 2,
-          description: "Imported lunch",
-          transactionDate: today.split("-").reverse().join("-"),
-          debitMinor: 1_000,
-          creditMinor: 0,
-          balanceMinor: 87_500,
-          externalReference: `ref-${randomUUID()}`,
-        },
-        {
-          rowNumber: 3,
-          description: "Invalid date transaction",
-          transactionDate: "31-02-2026",
-          debitMinor: 2_000,
-          creditMinor: 0,
-          balanceMinor: 85_500,
-        },
-      ],
-    };
-    const importResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/imports",
-      headers: authorization,
-      payload: importPayload,
-    });
-    expect(importResponse.statusCode).toBe(201);
-    const imported = importResponse.json<{ id: string }>();
-    const duplicateImport = await app.inject({
-      method: "POST",
-      url: "/api/v1/imports",
-      headers: authorization,
-      payload: importPayload,
-    });
-    expect(duplicateImport.statusCode).toBe(200);
-    expect(duplicateImport.json<{ id: string; duplicate: boolean }>())
-      .toMatchObject({ id: imported.id, duplicate: true });
-
-    const importList = await app.inject({
-      method: "GET",
-      url: "/api/v1/imports",
-      headers: authorization,
-    });
-    const batch = importList.json<{ items: Array<{ id: string; status: string; total_rows: number }> }>().items[0];
-    expect(batch).toMatchObject({ id: imported.id, status: "draft", total_rows: 2 });
-
-    const preview = await app.inject({
-      method: "GET",
-      url: `/api/v1/imports/${imported.id}/preview`,
-      headers: authorization,
-    });
-    const previewData = preview.json<{
-      rows: Array<{ id: string; validation_status: string; balance_minor: number | null }>;
-      reconciliation: { status: string; openingBalanceMinor: number; reportedClosingBalanceMinor: number };
-    }>();
-    expect(previewData.reconciliation).toMatchObject({
-      status: "matched",
-      openingBalanceMinor: 88_500,
-      reportedClosingBalanceMinor: 85_500,
-    });
-    expect(previewData.rows[0].balance_minor).toBe(87_500);
-    const rows = previewData.rows;
-    expect(rows).toHaveLength(2);
-    for (const row of rows) {
-      const approval = await app.inject({
-        method: "POST",
-        url: `/api/v1/imports/${imported.id}/rows/${row.id}/approve`,
-        headers: authorization,
-      });
-      expect(approval.statusCode).toBe(200);
-    }
-
-    const confirmation = await app.inject({
-      method: "POST",
-      url: `/api/v1/imports/${imported.id}/confirm`,
-      headers: authorization,
-    });
-    expect(confirmation.json<{ status: string; acceptedRows: number; rejectedRows?: number }>()).toMatchObject({
-      status: "completed",
-      acceptedRows: 1,
-    });
-
-    const completedImports = await app.inject({
-      method: "GET",
-      url: "/api/v1/imports",
-      headers: authorization,
-    });
-    expect(completedImports.json<{ items: Array<{ id: string; rejected_rows: number }> }>().items[0])
-      .toMatchObject({ id: imported.id, rejected_rows: 1 });
-
-    const transactions = await app.inject({
-      method: "GET",
-      url: "/api/v1/transactions",
-      headers: authorization,
-    });
-    expect(transactions.json<{ items: Array<{ description: string; transaction_at: string }> }>().items)
-      .toContainEqual(expect.objectContaining({
-        description: "Imported lunch",
-        transaction_at: expect.stringMatching(new RegExp(`^${today}`)),
-      }));
-
-    const refreshedBudgets = await app.inject({
-      method: "GET",
-      url: "/api/v1/budgets",
-      headers: authorization,
-    });
-    const refreshedItems = refreshedBudgets.json<{ items: Array<{ id: string; spent_minor: number }> }>().items;
-    expect(refreshedItems.find((budget) => budget.id === overallBudget.id)?.spent_minor).toBe(26_000);
-    expect(refreshedItems.find((budget) => budget.id === categoryBudget.id)?.spent_minor).toBe(25_000);
-
-    const categoryPerformance = await app.inject({
-      method: "GET",
-      url: `/api/v1/budgets/${categoryBudget.id}/performance`,
-      headers: authorization,
-    });
-    expect(categoryPerformance.json<{
-      spentMinor: number;
-      categoryAllocations: Array<{ categoryName: string; limitMinor: number; spentMinor: number; remainingMinor: number }>;
-    }>()).toMatchObject({
-      spentMinor: 25_000,
-      categoryAllocations: [{
-        categoryName: "Groceries",
-        limitMinor: 20_000,
-        spentMinor: 25_000,
-        remainingMinor: -5_000,
-      }],
-    });
-
-    const expenseTransactionId = responses.find((response) => response.statusCode === 201)!.json<{ id: string }>().id;
-    const metadataEdit = await app.inject({
-      method: "PATCH",
-      url: `/api/v1/transactions/${expenseTransactionId}`,
-      headers: authorization,
-      payload: { description: "Groceries updated" },
-    });
-    expect(metadataEdit.statusCode).toBe(200);
-    const attemptedAmountEdit = await app.inject({
-      method: "PATCH",
-      url: `/api/v1/transactions/${expenseTransactionId}`,
-      headers: authorization,
-      payload: { amountMinor: 1 },
-    });
-    expect(attemptedAmountEdit.statusCode).toBe(400);
-    const transactionAudit = await app.inject({
-      method: "GET",
-      url: `/api/v1/transactions/${expenseTransactionId}/audit`,
-      headers: authorization,
-    });
-    expect(transactionAudit.json<{ items: Array<{ action: string; before_data: string; after_data: string }> }>().items)
-      .toContainEqual(expect.objectContaining({
-        action: "metadata_updated",
-        before_data: expect.stringContaining("Groceries"),
-        after_data: expect.stringContaining("Groceries updated"),
-      }));
-    await app.inject({
-      method: "PATCH",
-      url: `/api/v1/transactions/${expenseTransactionId}`,
-      headers: authorization,
-      payload: { description: "=1+1" },
-    });
-    const exportResponse = await app.inject({
-      method: "GET",
-      url: `/api/v1/exports/transactions.csv?accountId=${account.id}`,
-      headers: authorization,
-    });
-    expect(exportResponse.headers["content-type"]).toContain("text/csv");
-    expect(exportResponse.body).toContain(`"'=1+1"`);
-    const jsonExport=await app.inject({
-      method:"GET",
-      url:"/api/v1/exports/transactions.json",
-      headers:authorization,
-    });
-    expect(jsonExport.statusCode).toBe(200);
-    expect(jsonExport.headers["content-type"]).toContain("application/json");
-    expect(jsonExport.json<{items:unknown[]}>()).toMatchObject({items:expect.any(Array)});
-    const backup=await app.inject({
-      method:"GET",
-      url:"/api/v1/exports/backup.json",
-      headers:authorization,
-    });
-    expect(backup.statusCode).toBe(200);
-    expect(backup.json<{version:number;data:Record<string,unknown[]>}>()).toMatchObject({
-      version:1,
-      data:expect.any(Object),
-    });
-
-    const reversal = await app.inject({
-      method: "POST",
-      url: `/api/v1/transactions/${expenseTransactionId}/reverse`,
-      headers: authorization,
-    });
-    expect(reversal.statusCode).toBe(201);
-    const duplicateReversal = await app.inject({
-      method: "POST",
-      url: `/api/v1/transactions/${expenseTransactionId}/reverse`,
-      headers: authorization,
-    });
-    expect(duplicateReversal.statusCode).toBe(400);
-
-    const reversedTransactions = await app.inject({
-      method: "GET",
-      url: `/api/v1/transactions?status=reversed`,
-      headers: authorization,
-    });
-    expect(reversedTransactions.json<{ items: Array<{ id: string; status: string }> }>().items)
-      .toContainEqual(expect.objectContaining({ id: expenseTransactionId, status: "reversed" }));
-    const balanceAfterReversal = await app.inject({
-      method: "GET",
-      url: `/api/v1/accounts/${account.id}/balance`,
-      headers: authorization,
-    });
-    expect(balanceAfterReversal.json<{ balanceMinor: number }>().balanceMinor).toBe(3_499_000);
-    const budgetArchive = await app.inject({
-      method: "POST",
-      url: `/api/v1/budgets/${categoryBudget.id}/archive`,
-      headers: authorization,
-    });
-    expect(budgetArchive.statusCode).toBe(200);
-    const activeBudgets = await app.inject({
-      method: "GET",
-      url: "/api/v1/budgets",
-      headers: authorization,
-    });
-    expect(activeBudgets.json<{ items: Array<{ id: string }> }>().items.map((item) => item.id))
-      .not.toContain(categoryBudget.id);
-    const loanAccountResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/accounts",
-      headers: authorization,
-      payload: {
-        name: "Test loan liability",
-        accountType: "loan",
-        currency: "INR",
-        openingBalanceMinor: 500_000,
-      },
-    });
-    const loanAccount = loanAccountResponse.json<{ id: string }>();
-    const loanResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/loans",
-      headers: authorization,
-      payload: {
-        accountId: loanAccount.id,
-        lenderName: "Test lender",
-        loanType: "personal",
-        originalPrincipalMinor: 500_000,
-        interestRate: "12",
-        startDate: today,
-        tenureMonths: 2,
-      },
-    });
-    expect(loanResponse.statusCode).toBe(201);
-    const loan = loanResponse.json<{ id: string }>();
-    const schedule = await app.inject({
-      method: "POST",
-      url: `/api/v1/loans/${loan.id}/schedule`,
-      headers: authorization,
-      payload: { principalMinor: 500_000, annualInterestPercent: 12, tenureMonths: 2 },
-    });
-    expect(schedule.statusCode).toBe(200);
-    const duplicateSchedule = await app.inject({
-      method: "POST",
-      url: `/api/v1/loans/${loan.id}/schedule`,
-      headers: authorization,
-      payload: { principalMinor: 500_000, annualInterestPercent: 12, tenureMonths: 2 },
-    });
-    expect(duplicateSchedule.statusCode).toBe(400);
-    const installmentSchedule = await app.inject({
-      method: "GET",
-      url: `/api/v1/loans/${loan.id}/schedule`,
-      headers: authorization,
-    });
-    const installments = installmentSchedule.json<{ items: Array<{
-      id: string;
-      scheduled_principal_minor: number;
-      scheduled_interest_minor: number;
-      scheduled_fees_minor: number;
-      status: string;
-    }> }>().items;
-    expect(installments).toHaveLength(2);
-    const firstInstallment = installments[0];
-    const payment = await app.inject({
-      method: "POST",
-      url: `/api/v1/installments/${firstInstallment.id}/payment`,
-      headers: authorization,
-      payload: {
-        paymentAccountId: account.id,
-        principalMinor: firstInstallment.scheduled_principal_minor,
-        interestMinor: firstInstallment.scheduled_interest_minor,
-        feesMinor: firstInstallment.scheduled_fees_minor,
-        idempotencyKey: `emi-${randomUUID()}`,
-      },
-    });
-    expect(payment.statusCode).toBe(201);
-    const loanBalance = await app.inject({
-      method: "GET",
-      url: `/api/v1/accounts/${loanAccount.id}/balance`,
-      headers: authorization,
-    });
-    expect(loanBalance.json<{ balanceMinor: number }>().balanceMinor)
-      .toBe(500_000 - firstInstallment.scheduled_principal_minor);
-    const recurringArchive = await app.inject({
-      method: "POST",
-      url: `/api/v1/recurring-rules/${recurringRule.id}/archive`,
-      headers: authorization,
-    });
-    expect(recurringArchive.statusCode).toBe(200);
-    const activeRecurringRules = await app.inject({
-      method: "GET",
-      url: "/api/v1/recurring-rules",
-      headers: authorization,
-    });
-    expect(activeRecurringRules.json<{ items: Array<{ id: string }> }>().items.map((item) => item.id))
-      .not.toContain(recurringRule.id);
-
-    const cardAccountResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/accounts",
-      headers: authorization,
-      payload: { name: "Test credit card", accountType: "credit_card", currency: "INR" },
-    });
-    const cardAccount = cardAccountResponse.json<{ id: string }>();
-    const cardResponse = await app.inject({
-      method: "POST",
-      url: "/api/v1/credit-cards",
-      headers: authorization,
-      payload: {
-        accountId: cardAccount.id,
-        cardName: "Test card",
-        creditLimitMinor: 100_000,
-        dueDay: Number(today.slice(-2)),
-        linkedPaymentAccountId: account.id,
-      },
-    });
-    expect(cardResponse.statusCode).toBe(201);
-    const card = cardResponse.json<{ id: string }>();
-    const cardPurchase = await app.inject({
-      method: "POST",
-      url: "/api/v1/transactions",
-      headers: authorization,
-      payload: {
-        transactionType: "expense",
-        amountMinor: 20_000,
-        currency: "INR",
-        accountId: cardAccount.id,
-        categoryId: category.id,
-        description: "Card purchase",
-        idempotencyKey: `card-purchase-${randomUUID()}`,
-      },
-    });
-    expect(cardPurchase.statusCode).toBe(201);
-    const cardPayment = await app.inject({
-      method: "POST",
-      url: `/api/v1/credit-cards/${card.id}/payment`,
-      headers: authorization,
-      payload: {
-        paymentAccountId: account.id,
-        amountMinor: 5_000,
-        paymentAt: new Date().toISOString(),
-        idempotencyKey: `card-payment-${randomUUID()}`,
-      },
-    });
-    expect(cardPayment.statusCode).toBe(201);
-    const cardList = await app.inject({
-      method: "GET",
-      url: "/api/v1/credit-cards",
-      headers: authorization,
-    });
-    expect(cardList.json<{ items: Array<{ id: string; outstanding_minor: number; available_limit_minor: number }> }>().items)
-      .toContainEqual(expect.objectContaining({
-        id: card.id,
-        outstanding_minor: 15_000,
-        available_limit_minor: 85_000,
-      }));
-    const cardStatement = await app.inject({
-      method: "GET",
-      url: `/api/v1/credit-cards/${card.id}/statement?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(cardStatement.statusCode).toBe(200);
-    expect(cardStatement.json<{
-      openingBalanceMinor: number;
-      closingBalanceMinor: number;
-      items: Array<{ description: string; amount_minor: number }>;
-    }>()).toMatchObject({
-      openingBalanceMinor: 0,
-      closingBalanceMinor: 15_000,
-      items: expect.arrayContaining([
-        expect.objectContaining({ description: "Card purchase", amount_minor: 20_000 }),
-        expect.objectContaining({ description: "Credit card bill payment", amount_minor: -5_000 }),
-      ]),
-    });
-    const invalidCardStatement = await app.inject({
-      method: "GET",
-      url: `/api/v1/credit-cards/${card.id}/statement?from=${today}&to=2020-01-01`,
-      headers: authorization,
-    });
-    expect(invalidCardStatement.statusCode).toBe(400);
-
-    const reminders = await app.inject({
-      method: "GET",
-      url: `/api/v1/reminders/upcoming?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(reminders.statusCode).toBe(200);
-    const reminderItems = reminders.json<{ items: Array<{
-      key: string;
-      sourceType: string;
-      sourceId: string;
-      title: string;
-      dueDate: string;
-      amountMinor: number;
-      currency: string;
-    }> }>().items;
-    expect(reminderItems).toContainEqual(expect.objectContaining({
-      sourceType: "credit_card",
-      sourceId: card.id,
-      title: "Test card bill",
-      dueDate: today,
-      amountMinor: 15_000,
-      currency: "INR",
-    }));
-    const cardReminder = reminderItems.find((item) => item.sourceType === "credit_card");
-    expect(cardReminder).toBeDefined();
-    const snooze = await app.inject({
-      method: "POST",
-      url: `/api/v1/reminders/${encodeURIComponent(cardReminder!.key)}/state`,
-      headers: authorization,
-      payload: {
-        status: "snoozed",
-        snoozeUntil: today,
-        sourceType: "credit_card",
-        sourceId: card.id,
-        dueDate: today,
-      },
-    });
-    expect(snooze.statusCode).toBe(200);
-    expect(snooze.json<{ status: string }>()).toMatchObject({ status: "snoozed" });
-    const dismissed = await app.inject({
-      method: "POST",
-      url: `/api/v1/reminders/${encodeURIComponent(cardReminder!.key)}/state`,
-      headers: authorization,
-      payload: {
-        status: "dismissed",
-        sourceType: "credit_card",
-        sourceId: card.id,
-        dueDate: today,
-      },
-    });
-    expect(dismissed.statusCode).toBe(200);
-    const afterDismissal = await app.inject({
-      method: "GET",
-      url: `/api/v1/reminders/upcoming?from=${today}&to=${today}`,
-      headers: authorization,
-    });
-    expect(afterDismissal.json<{ items: Array<{ sourceId: string }> }>().items
-      .some((item) => item.sourceId === card.id)).toBe(false);
-
-    const syncKey = `offline-${randomUUID()}`;
-    const syncOperation = {
-      deviceId: "test-device",
-      operationType: "transaction",
-      idempotencyKey: syncKey,
-      payload: {
-        transactionType: "expense",
-        amountMinor: 700,
-        currency: "INR",
-        accountId: account.id,
-        description: "Synced offline expense",
-        idempotencyKey: syncKey,
-      },
-    };
-    const synced = await app.inject({
-      method: "POST",
-      url: "/api/v1/sync/operations",
-      headers: authorization,
-      payload: syncOperation,
-    });
-    expect(synced.statusCode).toBe(201);
-    expect(synced.json<{ status: string }>().status).toBe("completed");
-    const repeatedSync = await app.inject({
-      method: "POST",
-      url: "/api/v1/sync/operations",
-      headers: authorization,
-      payload: syncOperation,
-    });
-    expect(repeatedSync.statusCode).toBe(200);
-    expect(repeatedSync.json<{ status: string }>().status).toBe("duplicate");
-    const registeredDevice = await app.inject({
-      method:"POST",
-      url:"/api/v1/sync/devices/register",
-      headers:authorization,
-      payload:{deviceId:"test-device",platform:"Android"},
-    });
-    expect(registeredDevice.statusCode).toBe(200);
-    expect(registeredDevice.json<{status:string}>()).toMatchObject({status:"registered"});
-    const operationStatus = await app.inject({
-      method:"GET",
-      url:`/api/v1/sync/operations/${syncKey}/status`,
-      headers:authorization,
-    });
-    expect(operationStatus.statusCode).toBe(200);
-    const changeFeed = await app.inject({
-      method:"GET",
-      url:"/api/v1/sync/changes",
-      headers:authorization,
-    });
-    expect(changeFeed.statusCode).toBe(200);
-    expect(changeFeed.json<{items:unknown[]}>()).toMatchObject({items:expect.any(Array)});
-    const conflictingSync = await app.inject({
-      method: "POST",
-      url: "/api/v1/sync/operations",
-      headers: authorization,
-      payload: {
-        ...syncOperation,
-        payload: { ...syncOperation.payload, amountMinor: 701 },
-      },
-    });
-    expect(conflictingSync.statusCode).toBe(409);
-
-    const candidateId = randomUUID();
-    const notificationKey = `notification-${randomUUID()}`;
-    const notificationPayload = {
-      candidateId,
-      deviceId: "test-device",
-      sourcePackage: "com.phonepe.app",
-      receivedAt: new Date().toISOString(),
-      amountMinor: 2_500,
-      currency: "INR",
-      direction: "expense",
-      description: "Notification grocery payment",
-      referenceHash: "a".repeat(64),
-      accountId: account.id,
-      categoryId: category.id,
-      idempotencyKey: notificationKey,
-    };
-    const notificationSync = await app.inject({
-      method: "POST",
-      url: "/api/v1/sync/operations",
-      headers: authorization,
-      payload: {
-        deviceId: "test-device",
-        operationType: "notification_confirmation",
-        idempotencyKey: notificationKey,
-        payload: notificationPayload,
-      },
-    });
-    expect(notificationSync.statusCode).toBe(201);
-    const notificationEvent = await db.execute({
-      sql: `SELECT processing_status,extracted_description FROM notification_events
-            WHERE user_id=? AND candidate_fingerprint IS NOT NULL`,
-      args: [registration.json<{ user: { id: string } }>().user.id],
-    });
-    expect(notificationEvent.rows).toContainEqual(expect.objectContaining({
-      processing_status: "posted",
-      extracted_description: "Notification grocery payment",
-    }));
-    const repeatedNotificationKey = `notification-${randomUUID()}`;
-    const repeatedNotification = await app.inject({
-      method: "POST",
-      url: "/api/v1/sync/operations",
-      headers: authorization,
-      payload: {
-        deviceId: "test-device",
-        operationType: "notification_confirmation",
-        idempotencyKey: repeatedNotificationKey,
-        payload: { ...notificationPayload, idempotencyKey: repeatedNotificationKey },
-      },
-    });
-    expect(repeatedNotification.statusCode).toBe(200);
-    const notificationTransactions = await db.execute({
-      sql: `SELECT COUNT(*) AS count FROM transactions WHERE user_id=? AND idempotency_key=?`,
-      args: [registration.json<{ user: { id: string } }>().user.id,`notification:${candidateId}`],
-    });
-    expect(Number(notificationTransactions.rows[0]?.count)).toBe(1);
+    const {token,user}=registration.json<{token:string;user:{id:string;email:string;phoneNumber:string;displayName:string}}>();
+    expect(user).toMatchObject({email,phoneNumber,displayName:"Credential User"});
+    const persisted=await db.execute({sql:"SELECT phone_verified_at FROM users WHERE id=?",args:[user.id]});
+    expect(persisted.rows[0]?.phone_verified_at).toBeNull();
+    const passwordRow=await db.execute({sql:"SELECT password_hash FROM users WHERE id=?",args:[user.id]});
+    const passwordHash=String(passwordRow.rows[0]?.password_hash);
+    expect(passwordHash).toMatch(/^\$2[aby]\$12\$/);
+    expect(passwordHash).not.toBe(password);
+    const identity=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${token}`}});
+    expect(identity.json<{user:{id:string;email:string|null;phoneNumber:string|null}}>().user).toMatchObject({id:user.id,email,phoneNumber});
+    const accounts=await app.inject({method:"GET",url:"/api/v1/accounts",headers:{authorization:`Bearer ${token}`}});
+    expect(accounts.json<{items:unknown[]}>().items).toHaveLength(0);
+    const login=await app.inject({method:"POST",url:"/api/v1/auth/login",payload:{email,password}});
+    expect(login.statusCode).toBe(200);
+    expect(login.json<{user:{id:string}}>().user.id).toBe(user.id);
+    const badPassword=await app.inject({method:"POST",url:"/api/v1/auth/login",payload:{email,password:"NotThePassword123!"}});
+    expect(badPassword.statusCode).toBe(401);
   });
 
-  it("confirms recurring occurrences idempotently and advances the next date", async () => {
-    const email=`recurring-${randomUUID()}@example.test`;
-    const registration=await app.inject({
-      method:"POST",
-      url:"/api/v1/auth/register",
-      payload:{email,displayName:"Recurring Test",password:"SafePassphrase123!"},
+  it("allows the actual local Web origin and reflects CORS headers on preflight",async()=>{
+    for(const origin of ["http://127.0.0.1:5173","http://localhost:5173"]){
+      const response=await app.inject({
+        method:"OPTIONS",
+        url:"/api/v1/auth/register",
+        headers:{
+          origin,
+          "access-control-request-method":"POST",
+          "access-control-request-headers":"content-type"
+        }
+      });
+      expect(response.statusCode).toBe(204);
+      expect(response.headers["access-control-allow-origin"]).toBe(origin);
+    }
+  });
+
+  it("keeps an active session alive with a rolling inactivity window until logout",async()=>{
+    const user=await createUserWithAccount();
+    const created=await db.execute({sql:"SELECT expires_at FROM sessions WHERE user_id=? ORDER BY created_at DESC LIMIT 1",args:[user.userId]});
+    const firstExpiry=Date.parse(String(created.rows[0]?.expires_at));
+    expect(firstExpiry).toBeGreaterThan(Date.now()+29*24*60*60*1000);
+
+    const nearExpiry=new Date(Date.now()+10*24*60*60*1000).toISOString();
+    await db.execute({sql:"UPDATE sessions SET expires_at=? WHERE user_id=?",args:[nearExpiry,user.userId]});
+    const authenticated=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${user.token}`}});
+    expect(authenticated.statusCode).toBe(200);
+    const renewed=await db.execute({sql:"SELECT expires_at FROM sessions WHERE user_id=? ORDER BY created_at DESC LIMIT 1",args:[user.userId]});
+    expect(Date.parse(String(renewed.rows[0]?.expires_at))).toBeGreaterThan(Date.now()+29*24*60*60*1000);
+
+    const logout=await app.inject({method:"POST",url:"/api/v1/auth/logout",headers:{authorization:`Bearer ${user.token}`}});
+    expect(logout.statusCode).toBe(200);
+    const afterLogout=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${user.token}`}});
+    expect(afterLogout.statusCode).toBe(401);
+  });
+
+  it("rejects a session after its inactivity expiry",async()=>{
+    const user=await createUserWithAccount();
+    await db.execute({sql:"UPDATE sessions SET expires_at=? WHERE user_id=?",args:[new Date(Date.now()-1000).toISOString(),user.userId]});
+    const response=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${user.token}`}});
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("links verified manual and SMS account records without duplicating masked accounts",async()=>{
+    const user=await createUserWithAccount();
+    const payload={name:"HDFC Bank account ••••1234",accountType:"bank",institutionName:"HDFC Bank",maskedAccountNumber:"••••1234",linkMethod:"sms",ownershipConfirmed:true,currency:"INR",idempotencyKey:"sms-account:first-discovery"};
+    const first=await app.inject({method:"POST",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`},payload});
+    expect(first.statusCode).toBe(201);
+    const firstId=first.json<{id:string}>().id;
+    const duplicate=await app.inject({method:"POST",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`},payload:{...payload,idempotencyKey:"sms-account:second-discovery"}});
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json<{id:string;duplicate:boolean}>()).toEqual({id:firstId,duplicate:true});
+    const accounts=await app.inject({method:"GET",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`}});
+    expect(accounts.json<{items:Array<Record<string,unknown>>}>().items).toEqual(expect.arrayContaining([
+      expect.objectContaining({id:firstId,link_method:"sms",masked_account_number:"••••1234",ownership_confirmation_method:"user_attestation"})
+    ]));
+    const unconfirmed=await app.inject({method:"POST",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`},payload:{name:"Other",accountType:"bank"}});
+    expect(unconfirmed.statusCode).toBe(400);
+  });
+
+  it("rejects duplicate and malformed email/mobile registration inputs",async()=>{
+    const user=await createUserWithAccount();
+    const duplicateEmail=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.21",payload:{email:user.email,phoneNumber:"+14155550901",displayName:"Another User",password:"SafePassword123!"}});
+    const duplicatePhone=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.22",payload:{email:`${randomUUID()}@example.com`,phoneNumber:user.phoneNumber,displayName:"Another User",password:"SafePassword123!"}});
+    const malformedPhone=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.23",payload:{email:`${randomUUID()}@example.com`,phoneNumber:"4155550100",displayName:"Another User",password:"SafePassword123!"}});
+    expect(duplicateEmail.statusCode).toBe(409);
+    expect(duplicatePhone.statusCode).toBe(409);
+    expect(malformedPhone.statusCode).toBe(400);
+    const retiredOtpRoute=await app.inject({method:"POST",url:"/api/v1/auth/otp/start",headers:{authorization:`Bearer ${user.token}`},payload:{}});
+    expect(retiredOtpRoute.statusCode).toBe(404);
+  });
+
+  it("prevents concurrent registrations from creating duplicate profiles",async()=>{
+    const payload={email:`${randomUUID()}@example.com`,phoneNumber:`+1415${Math.floor(1000000+Math.random()*8999999)}`,displayName:"Concurrent User",password:"SafePassword123!"};
+    const responses=await Promise.all([1,2].map(()=>app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.50",payload})));
+    expect(responses.map(response=>response.statusCode).sort()).toEqual([201,409]);
+    const rows=await db.execute({sql:"SELECT COUNT(*) AS count FROM users WHERE email=?",args:[payload.email]});
+    expect(Number(rows.rows[0]?.count)).toBe(1);
+  });
+
+  it("rejects passwords beyond bcrypt's UTF-8 input limit before creating profiles",async()=>{
+    const baseEmail=`${randomUUID()}@example.com`;
+    const passwords=["short", "a".repeat(73), "😀".repeat(19)];
+    for(const [index,password] of passwords.entries()){
+      const response=await app.inject({
+        method:"POST",
+        url:"/api/v1/auth/register",
+        remoteAddress:`192.0.2.${30+index}`,
+        payload:{email:`${index}.${baseEmail}`,phoneNumber:`+1415555012${index}`,displayName:"Password Test",password}
+      });
+      expect(response.statusCode).toBe(400);
+    }
+    const rows=await db.execute({sql:"SELECT COUNT(*) AS count FROM users WHERE email LIKE ?",args:[`%.${baseEmail}`]});
+    expect(Number(rows.rows[0]?.count)).toBe(0);
+  });
+
+  it("changes a password only after reauthentication and revokes prior sessions",async()=>{
+    const user=await createUserWithAccount();
+    const secondLogin=await app.inject({method:"POST",url:"/api/v1/auth/login",remoteAddress:"192.0.2.71",payload:{email:user.email,password:user.password}});
+    const secondToken=secondLogin.json<{token:string}>().token;
+    const wrongPassword=await app.inject({method:"POST",url:"/api/v1/users/me/password/change",remoteAddress:"192.0.2.72",headers:{authorization:`Bearer ${user.token}`},payload:{currentPassword:"wrong-password",newPassword:"NewSafePassword456!"}});
+    expect(wrongPassword.statusCode).toBe(401);
+    const samePassword=await app.inject({method:"POST",url:"/api/v1/users/me/password/change",remoteAddress:"192.0.2.73",headers:{authorization:`Bearer ${user.token}`},payload:{currentPassword:user.password,newPassword:user.password}});
+    expect(samePassword.statusCode).toBe(400);
+
+    const changed=await app.inject({method:"POST",url:"/api/v1/users/me/password/change",remoteAddress:"192.0.2.74",headers:{authorization:`Bearer ${user.token}`},payload:{currentPassword:user.password,newPassword:"NewSafePassword456!"}});
+    expect(changed.statusCode).toBe(200);
+    const replacementToken=changed.json<{token:string;expiresAt:string}>().token;
+    expect(replacementToken).toBeTruthy();
+    expect(Date.parse(changed.json<{expiresAt:string}>().expiresAt)).toBeGreaterThan(Date.now()+29*24*60*60*1000);
+    for(const previousToken of [user.token,secondToken]){
+      const revoked=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${previousToken}`}});
+      expect(revoked.statusCode).toBe(401);
+    }
+    const authenticated=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${replacementToken}`}});
+    expect(authenticated.statusCode).toBe(200);
+    const oldPasswordLogin=await app.inject({method:"POST",url:"/api/v1/auth/login",remoteAddress:"192.0.2.75",payload:{email:user.email,password:user.password}});
+    const newPasswordLogin=await app.inject({method:"POST",url:"/api/v1/auth/login",remoteAddress:"192.0.2.76",payload:{email:user.email,password:"NewSafePassword456!"}});
+    expect(oldPasswordLogin.statusCode).toBe(401);
+    expect(newPasswordLogin.statusCode).toBe(200);
+  },20000);
+
+  it("rolls back user and initialization rows when registration setup fails",async()=>{
+    const email=`${randomUUID()}@example.com`;
+    const phoneNumber=`+1415${Math.floor(1000000+Math.random()*8999999)}`;
+    const payload={email,phoneNumber,displayName:"Atomic Registration",password:"SafePassword123!"};
+    await db.execute("CREATE TRIGGER fail_registration_category BEFORE INSERT ON categories BEGIN SELECT RAISE(ABORT,'forced category failure'); END");
+    try{
+      const failed=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.40",payload});
+      expect(failed.statusCode).toBe(500);
+      const leftovers=await db.execute({
+        sql:"SELECT (SELECT COUNT(*) FROM users WHERE email=?) AS users,(SELECT COUNT(*) FROM chart_of_accounts WHERE account_code IN ('equity','income','expense') AND user_id=(SELECT id FROM users WHERE email=?)) AS ledgers",
+        args:[email,email]
+      });
+      expect(Number(leftovers.rows[0]?.users)).toBe(0);
+      expect(Number(leftovers.rows[0]?.ledgers)).toBe(0);
+    }finally{
+      await db.execute("DROP TRIGGER fail_registration_category");
+    }
+    const retry=await app.inject({method:"POST",url:"/api/v1/auth/register",remoteAddress:"192.0.2.41",payload});
+    expect(retry.statusCode).toBe(201);
+  });
+
+  it("links a mobile number to the existing source profile only after current-password confirmation",async()=>{
+    const user=await createUserWithAccount();
+    const otherUser=await createUserWithAccount();
+    const phoneNumber=`+1415${Math.floor(1000000+Math.random()*8999999)}`;
+    const unauthenticated=await app.inject({method:"POST",url:"/api/v1/users/me/phone/link",remoteAddress:"192.0.2.14",payload:{phoneNumber,password:user.password}});
+    expect(unauthenticated.statusCode).toBe(401);
+    const invalid=await app.inject({method:"POST",url:"/api/v1/users/me/phone/link",headers:{authorization:`Bearer ${user.token}`},payload:{phoneNumber,password:"wrong-password"}});
+    expect(invalid.statusCode).toBe(401);
+    const linked=await app.inject({method:"POST",url:"/api/v1/users/me/phone/link",headers:{authorization:`Bearer ${user.token}`},payload:{phoneNumber,password:user.password}});
+    expect(linked.statusCode).toBe(200);
+    expect(linked.json<{user:{id:string;phoneNumber:string;phoneVerified:boolean}}>().user).toEqual({id:user.userId,phoneNumber,phoneVerified:false});
+    const duplicate=await app.inject({method:"POST",url:"/api/v1/users/me/phone/link",headers:{authorization:`Bearer ${otherUser.token}`},payload:{phoneNumber,password:otherUser.password}});
+    expect(duplicate.statusCode).toBe(409);
+    const identity=await app.inject({method:"GET",url:"/api/v1/users/me",headers:{authorization:`Bearer ${user.token}`}});
+    expect(identity.json<{user:{id:string;phoneNumber:string}}>().user).toMatchObject({id:user.userId,phoneNumber});
+    const persisted=await db.execute({sql:"SELECT phone_verified_at FROM users WHERE id=?",args:[user.userId]});
+    expect(persisted.rows[0]?.phone_verified_at).toBeNull();
+    const accounts=await app.inject({method:"GET",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`}});
+    expect(accounts.json<{items:Array<{id:string}>}>().items.map(account=>account.id)).toContain(user.accountId);
+  });
+
+  it("rejects unauthenticated account access",async()=>{
+    const response=await app.inject({method:"GET",url:"/api/v1/accounts"});
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("reports session database failures as server errors instead of invalid sessions",async()=>{
+    const user=await createUserWithAccount();
+    await db.execute("DROP TABLE sessions");
+    try{
+      const response=await app.inject({method:"GET",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`}});
+      expect(response.statusCode).toBe(500);
+      expect(response.json<{message:string}>().message).toBe("An unexpected server error occurred.");
+    }finally{
+      await migrate();
+    }
+  });
+
+  it("records correlated request telemetry without URLs, headers, or sensitive values",async()=>{
+    telemetryEvents.length=0;
+    const response=await app.inject({
+      method:"GET",
+      url:"/api/v1/accounts?search=PrivateBankName",
+      headers:{authorization:"Bearer do-not-log-this-token"}
     });
-    const {token}=registration.json<{token:string}>();
-    const authorization={authorization:`Bearer ${token}`};
-    const today=new Date().toISOString().slice(0,10);
-    const accountResponse=await app.inject({
+    const correlationId=String(response.headers["x-correlation-id"]);
+    const event=telemetryEvents.filter(item=>item.eventType==="FinovaApiRequest").at(-1);
+
+    expect(response.statusCode).toBe(401);
+    expect(correlationId).toMatch(/^[a-f\d-]{36}$/i);
+    expect(response.json<{requestId:string}>().requestId).toBe(correlationId);
+    expect(event?.attributes).toMatchObject({
+      method:"GET",
+      endpoint:"/api/v1/accounts",
+      statusCode:401,
+      correlationId,
+      applicationError:false
+    });
+    expect(typeof event?.attributes.timestamp).toBe("number");
+    expect(typeof event?.attributes.responseTimeMs).toBe("number");
+    expect(JSON.stringify(event)).not.toContain("PrivateBankName");
+    expect(JSON.stringify(event)).not.toContain("do-not-log-this-token");
+  });
+
+  it("posts SMS transactions atomically and updates history, reports and categories",async()=>{
+    const {token,accountId,categories}=await createUserWithAccount();
+    const sourceReference="a".repeat(64);
+    const payload={transactionType:"expense",amountMinor:125050,currency:"INR",accountId,categoryId:categories.find(item=>item.name==="Food"&&item.category_type==="expense")!.id,description:"Zomato",transactionAt:"2026-03-01T10:30:00.000Z",idempotencyKey:`sms:${sourceReference}`,sourceType:"sms",sourceReference};
+    const first=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload});
+    expect(first.statusCode).toBe(201);
+    const saved=first.json<{id:string;duplicate:boolean}>();
+    expect(saved.duplicate).toBe(false);
+
+    const replay=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload});
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json<{id:string;duplicate:boolean}>()).toEqual({id:saved.id,journalEntryId:expect.any(String),duplicate:true});
+
+    const history=await app.inject({method:"GET",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`}});
+    expect(history.json<{items:Array<{source_type:string;category_name:string}>}>().items).toEqual([
+      expect.objectContaining({source_type:"sms",category_name:"Food"})
+    ]);
+    const summary=await app.inject({method:"GET",url:"/api/v1/reports/summary",headers:{authorization:`Bearer ${token}`}});
+    expect(summary.json<{expenseMinor:number}>().expenseMinor).toBe(125050);
+    const balance=await app.inject({method:"GET",url:`/api/v1/accounts/${accountId}/balance`,headers:{authorization:`Bearer ${token}`}});
+    expect(balance.json<{balanceMinor:number}>().balanceMinor).toBe(-25050);
+    const report=await app.inject({method:"GET",url:"/api/v1/reports/categories",headers:{authorization:`Bearer ${token}`}});
+    expect(report.json<{items:Array<{category_name:string;amount_minor:number}>}>().items).toEqual([
+      expect.objectContaining({category_name:"Food",amount_minor:125050})
+    ]);
+  });
+
+  it("returns tenant-scoped monthly insights and alerts when an active budget reaches its threshold",async()=>{
+    const owner=await createUserWithAccount();
+    const other=await createUserWithAccount();
+    const nowParts=new Map(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));
+    const nowDate=`${nowParts.get("year")}-${nowParts.get("month")}-${nowParts.get("day")}`;
+    const monthStart=`${nowParts.get("year")}-${nowParts.get("month")}-01`;
+    const transaction=await app.inject({
+      method:"POST",
+      url:"/api/v1/transactions",
+      headers:{authorization:`Bearer ${owner.token}`},
+      payload:{transactionType:"expense",amountMinor:12000,currency:"INR",accountId:owner.accountId,categoryId:owner.categories.find(item=>item.name==="Food"&&item.category_type==="expense")!.id,description:"Groceries",transactionAt:`${nowDate}T06:30:00.000Z`,idempotencyKey:`insight:${randomUUID()}`}
+    });
+    expect(transaction.statusCode).toBe(201);
+    const budget=await app.inject({
+      method:"POST",
+      url:"/api/v1/budgets",
+      headers:{authorization:`Bearer ${owner.token}`},
+      payload:{name:"Monthly spending",periodType:"monthly",startDate:monthStart,endDate:nowDate,totalLimitMinor:10000,currency:"INR"}
+    });
+    expect(budget.statusCode).toBe(201);
+    const insights=await app.inject({method:"GET",url:"/api/v1/reports/insights",headers:{authorization:`Bearer ${owner.token}`}});
+    const body=insights.json<{period:{from:string;to:string};totals:{expenseMinor:number};items:Array<{type:string;severity:string}>}>();
+    expect(insights.statusCode).toBe(200);
+    expect(body.period).toEqual({from:monthStart,to:nowDate,previousFrom:expect.any(String),previousTo:expect.any(String)});
+    expect(body.totals.expenseMinor).toBe(12000);
+    expect(body.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({type:"budget",severity:"warning"}),
+      expect.objectContaining({type:"top_category",severity:"info"})
+    ]));
+    const otherInsights=await app.inject({method:"GET",url:"/api/v1/reports/insights",headers:{authorization:`Bearer ${other.token}`}});
+    expect(otherInsights.json<{totals:{expenseMinor:number}}>().totals.expenseMinor).toBe(0);
+  });
+
+  it("filters report dates by the user's local calendar day, inclusive at both ends",async()=>{
+    const user=await createUserWithAccount();
+    const foodCategory=user.categories.find(item=>item.name==="Food"&&item.category_type==="expense")!.id;
+    const entries=[
+      {transactionAt:"2025-12-31T18:29:59.000Z",amountMinor:111},
+      {transactionAt:"2025-12-31T18:30:00.000Z",amountMinor:222},
+      {transactionAt:"2026-01-31T18:29:59.000Z",amountMinor:333},
+      {transactionAt:"2026-01-31T18:30:00.000Z",amountMinor:444}
+    ];
+    for(const entry of entries){
+      const response=await app.inject({
+        method:"POST",
+        url:"/api/v1/transactions",
+        headers:{authorization:`Bearer ${user.token}`},
+        payload:{transactionType:"expense",amountMinor:entry.amountMinor,currency:"INR",accountId:user.accountId,categoryId:foodCategory,description:"Date boundary",transactionAt:entry.transactionAt,idempotencyKey:`date-range:${entry.amountMinor}`}
+      });
+      expect(response.statusCode).toBe(201);
+    }
+    const query="from=2026-01-01&to=2026-01-31";
+    const summary=await app.inject({method:"GET",url:`/api/v1/reports/summary?${query}`,headers:{authorization:`Bearer ${user.token}`}});
+    expect(summary.json<{expenseMinor:number}>().expenseMinor).toBe(555);
+    const categories=await app.inject({method:"GET",url:`/api/v1/reports/categories?${query}`,headers:{authorization:`Bearer ${user.token}`}});
+    expect(categories.json<{items:Array<{amount_minor:number}>}>().items[0]?.amount_minor).toBe(555);
+    const invalidRange=await app.inject({method:"GET",url:"/api/v1/reports/summary?from=2026-02-01&to=2026-01-01",headers:{authorization:`Bearer ${user.token}`}});
+    expect(invalidRange.statusCode).toBe(400);
+  });
+
+  it("returns actual monthly cash flow and ledger-derived net-worth trends",async()=>{
+    const user=await createUserWithAccount();
+    const dateParts=new Map(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));
+    const today=`${dateParts.get("year")}-${dateParts.get("month")}-${dateParts.get("day")}`;
+    for(const [transactionType,amountMinor] of [["income",10000],["expense",2500]] as const){
+      const response=await app.inject({
+        method:"POST",
+        url:"/api/v1/transactions",
+        headers:{authorization:`Bearer ${user.token}`},
+        payload:{transactionType,amountMinor,currency:"INR",accountId:user.accountId,description:"Trend fixture",transactionAt:`${today}T12:00:00.000Z`,idempotencyKey:`trend:${transactionType}:${randomUUID()}`}
+      });
+      expect(response.statusCode).toBe(201);
+    }
+    const response=await app.inject({method:"GET",url:"/api/v1/reports/trends?months=6",headers:{authorization:`Bearer ${user.token}`}});
+    const body=response.json<{currency:string;items:Array<{month:string;incomeMinor:number;expenseMinor:number;netCashFlowMinor:number;netWorthMinor:number}>;dailyItems:Array<{date:string;expenseMinor:number}>}>();
+    const current=body.items.find(item=>item.month===today.slice(0,7));
+    expect(response.statusCode).toBe(200);
+    expect(body.currency).toBe("INR");
+    expect(body.items).toHaveLength(6);
+    expect(current).toMatchObject({incomeMinor:10000,expenseMinor:2500,netCashFlowMinor:7500,netWorthMinor:107500});
+    expect(body.dailyItems).toHaveLength(30);
+    expect(body.dailyItems.find(item=>item.date===today)?.expenseMinor).toBe(2500);
+  });
+
+  it("does not add foreign-currency amounts into base-currency summary values",async()=>{
+    const user=await createUserWithAccount();
+    const foreignAccount=await app.inject({
       method:"POST",
       url:"/api/v1/accounts",
-      headers:authorization,
-      payload:{name:"Recurring bank",accountType:"bank",currency:"INR",openingBalanceMinor:100000},
+      headers:{authorization:`Bearer ${user.token}`},
+      payload:{name:"USD wallet",accountType:"bank",currency:"USD",openingBalanceMinor:25000,ownershipConfirmed:true}
     });
-    const account=accountResponse.json<{id:string}>();
-    const ruleResponse=await app.inject({
+    const accountId=foreignAccount.json<{id:string}>().id;
+    const posted=await app.inject({
       method:"POST",
-      url:"/api/v1/recurring-rules",
-      headers:authorization,
-      payload:{
-        transactionType:"expense",
-        amountMinor:5000,
-        currency:"INR",
-        accountId:account.id,
-        frequency:"monthly",
-        intervalValue:1,
-        startDate:today,
-      },
+      url:"/api/v1/transactions",
+      headers:{authorization:`Bearer ${user.token}`},
+      payload:{transactionType:"expense",amountMinor:1250,currency:"USD",accountId,description:"Foreign purchase",idempotencyKey:`currency:${randomUUID()}`}
     });
-    const rule=ruleResponse.json<{id:string}>();
-    const first=await app.inject({
+    expect(posted.statusCode).toBe(201);
+    const summary=await app.inject({method:"GET",url:"/api/v1/reports/summary",headers:{authorization:`Bearer ${user.token}`}});
+    expect(summary.json<{currency:string;expenseMinor:number;assetsMinor:number}>()).toMatchObject({currency:"INR",expenseMinor:0,assetsMinor:100000});
+  });
+
+  it("lists only the authenticated user's upcoming recurring payments",async()=>{
+    const owner=await createUserWithAccount();
+    const other=await createUserWithAccount();
+    const dateParts=new Map(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));
+    const today=`${dateParts.get("year")}-${dateParts.get("month")}-${dateParts.get("day")}`;
+    for(const user of [owner,other]){
+      const recurring=await app.inject({
+        method:"POST",
+        url:"/api/v1/recurring-rules",
+        headers:{authorization:`Bearer ${user.token}`},
+        payload:{transactionType:"expense",amountMinor:24500,currency:"INR",accountId:user.accountId,frequency:"monthly",startDate:today}
+      });
+      expect(recurring.statusCode).toBe(201);
+    }
+    const response=await app.inject({method:"GET",url:"/api/v1/reminders/upcoming",headers:{authorization:`Bearer ${owner.token}`}});
+    const body=response.json<{from:string;to:string;items:Array<{type:string;amountMinor:number;accountName:string}>}>();
+    expect(response.statusCode).toBe(200);
+    expect(body.from).toBe(today);
+    expect(body.items).toEqual([
+      expect.objectContaining({type:"recurring",amountMinor:24500,accountName:"Primary bank"})
+    ]);
+  });
+
+  it("shows a positive credit-card opening liability on its upcoming due date",async()=>{
+    const user=await createUserWithAccount();
+    const dateParts=new Map(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(part=>[part.type,part.value]));
+    const today=`${dateParts.get("year")}-${dateParts.get("month")}-${dateParts.get("day")}`;
+    const [year,month,day]=today.split("-").map(Number);
+    const dueDay=day<=25?day+5:5;
+    const account=await app.inject({
       method:"POST",
-      url:`/api/v1/recurring-rules/${rule.id}/confirm`,
-      headers:authorization,
+      url:"/api/v1/accounts",
+      headers:{authorization:`Bearer ${user.token}`},
+      payload:{name:"Travel card",accountType:"credit_card",currency:"INR",openingBalanceMinor:50000,ownershipConfirmed:true}
     });
-    expect(first.statusCode).toBe(200);
-    const second=await app.inject({
+    const accountId=account.json<{id:string}>().id;
+    const creditCard=await app.inject({
       method:"POST",
-      url:`/api/v1/recurring-rules/${rule.id}/confirm`,
-      headers:authorization,
+      url:"/api/v1/credit-cards",
+      headers:{authorization:`Bearer ${user.token}`},
+      payload:{accountId,cardName:"Travel card",creditLimitMinor:500000,dueDay}
     });
-    expect(second.statusCode).toBe(200);
-    const balance=await app.inject({
-      method:"GET",
-      url:`/api/v1/accounts/${account.id}/balance`,
-      headers:authorization,
+    expect(creditCard.statusCode).toBe(201);
+    const balance=await app.inject({method:"GET",url:`/api/v1/accounts/${accountId}/balance`,headers:{authorization:`Bearer ${user.token}`}});
+    expect(balance.json<{balanceMinor:number}>().balanceMinor).toBe(50000);
+    const reminders=await app.inject({method:"GET",url:"/api/v1/reminders/upcoming",headers:{authorization:`Bearer ${user.token}`}});
+    expect(reminders.json<{items:Array<{type:string;amountMinor:number}>}>().items).toEqual(expect.arrayContaining([
+      expect.objectContaining({type:"credit_card",amountMinor:50000})
+    ]));
+  });
+
+  it("posts imported transactions through the ledger and makes import retries idempotent",async()=>{
+    const {token,accountId,categories}=await createUserWithAccount();
+    const sourceReference="c".repeat(64);
+    const payload={transactionType:"expense",amountMinor:449406,currency:"INR",accountId,categoryId:categories.find(item=>item.name==="Food"&&item.category_type==="expense")!.id,description:"Cafe · Note: Lunch · Tags: #Online",transactionAt:"2026-12-01T06:21:00.000Z",idempotencyKey:`import:${sourceReference}`,sourceType:"import",sourceReference};
+    const first=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload});
+    expect(first.statusCode).toBe(201);
+    const saved=first.json<{id:string}>();
+    const replay=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload});
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json<{id:string;duplicate:boolean}>()).toEqual({id:saved.id,journalEntryId:expect.any(String),duplicate:true});
+    const conflict=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload:{...payload,amountMinor:500000}});
+    expect(conflict.statusCode).toBe(409);
+    const history=await app.inject({method:"GET",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`}});
+    expect(history.json<{items:Array<{source_type:string}>}>().items).toEqual([
+      expect.objectContaining({source_type:"import"})
+    ]);
+    const invalid=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload:{...payload,sourceReference:"not-a-hash"}});
+    expect(invalid.statusCode).toBe(400);
+  });
+
+  it("rejects idempotency-key reuse with a different payload and keeps one posting",async()=>{
+    const {token,accountId}=await createUserWithAccount();
+    const payload={transactionType:"income",amountMinor:50000,currency:"INR",accountId,description:"Salary",transactionAt:"2026-03-02T10:00:00.000Z",idempotencyKey:"salary-replay"};
+    const first=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload});
+    expect(first.statusCode).toBe(201);
+    const conflict=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload:{...payload,amountMinor:60000}});
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json<{code:string}>().code).toBe("IDEMPOTENCY_CONFLICT");
+    const history=await app.inject({method:"GET",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`}});
+    expect(history.json<{items:Array<unknown>}>().items).toHaveLength(1);
+  });
+
+  it("deduplicates concurrent transaction retries without duplicate journal postings",async()=>{
+    const {token,userId,accountId}=await createUserWithAccount();
+    const payload={transactionType:"expense",amountMinor:2200,currency:"INR",accountId,description:"Metro",transactionAt:"2026-03-03T08:00:00.000Z",idempotencyKey:"parallel-retry"};
+    const responses=await Promise.all([1,2].map(()=>app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload})));
+    expect(responses.map(response=>response.statusCode).sort()).toEqual([200,201]);
+    const {db}=await import("./db.js");
+    const rows=await db.execute({sql:"SELECT COUNT(*) AS transactions,COUNT(DISTINCT journal_entry_id) AS journals FROM transactions WHERE user_id=? AND idempotency_key=?",args:[userId,"parallel-retry"]});
+    expect(Number(rows.rows[0].transactions)).toBe(1);
+    expect(Number(rows.rows[0].journals)).toBe(1);
+  });
+
+  it("rolls back journal and transaction rows when the audit write fails",async()=>{
+    const {token,userId,accountId}=await createUserWithAccount();
+    const {db}=await import("./db.js");
+    await db.execute("CREATE TRIGGER fail_transaction_audit BEFORE INSERT ON audit_log WHEN NEW.entity_type='transaction' BEGIN SELECT RAISE(ABORT,'forced audit failure'); END");
+    try {
+      telemetryEvents.length=0;
+      telemetryExceptions.length=0;
+      const response=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`},payload:{transactionType:"expense",amountMinor:1234,currency:"INR",accountId,description:"Atomic failure",idempotencyKey:"atomic-failure"}});
+      expect(response.statusCode).toBe(500);
+      const errorEvent=telemetryEvents.filter(item=>item.eventType==="FinovaApiError").at(-1);
+      expect(errorEvent?.attributes).toMatchObject({statusCode:500,errorType:"ApplicationError",applicationError:true});
+      expect(JSON.stringify(errorEvent)).not.toContain("forced audit failure");
+      expect(telemetryExceptions[0]?.message).toBe("ApplicationError");
+      const rows=await db.execute({sql:"SELECT (SELECT COUNT(*) FROM transactions WHERE user_id=? AND idempotency_key=?) AS transactions,(SELECT COUNT(*) FROM journal_entries WHERE user_id=? AND description='Atomic failure') AS journals",args:[userId,"atomic-failure",userId]});
+      expect(Number(rows.rows[0].transactions)).toBe(0);
+      expect(Number(rows.rows[0].journals)).toBe(0);
+    } finally {
+      await db.execute("DROP TRIGGER fail_transaction_audit");
+    }
+  });
+
+  it("keeps serving requests when New Relic telemetry recording throws",async()=>{
+    configureTelemetryAgent({
+      recordCustomEvent:()=>{throw new Error("sensitive telemetry transport detail");},
+      noticeError:()=>{throw new Error("sensitive telemetry transport detail");}
     });
-    expect(balance.json<{balanceMinor:number}>().balanceMinor).toBe(90000);
+    try {
+      const response=await app.inject({method:"GET",url:"/health"});
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["x-correlation-id"]).toBeTruthy();
+    } finally {
+      configureTelemetryAgent(testTelemetryAgent);
+    }
+  });
+
+  it("makes offline sync operations durable and rejects conflicting operation replays",async()=>{
+    const {token,userId,accountId}=await createUserWithAccount();
+    const operation={deviceId:"device-1",idempotencyKey:"offline-sms-1",operationType:"transaction",payload:{transactionType:"income",amountMinor:7300,currency:"INR",accountId,description:"Cashback",transactionAt:"2026-03-04T12:00:00.000Z"}};
+    const first=await app.inject({method:"POST",url:"/api/v1/sync/operations",headers:{authorization:`Bearer ${token}`},payload:operation});
+    expect(first.statusCode).toBe(201);
+    expect(first.json<{status:string}>().status).toBe("completed");
+    const replay=await app.inject({method:"POST",url:"/api/v1/sync/operations",headers:{authorization:`Bearer ${token}`},payload:operation});
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json<{status:string}>().status).toBe("duplicate");
+    const conflict=await app.inject({method:"POST",url:"/api/v1/sync/operations",headers:{authorization:`Bearer ${token}`},payload:{...operation,payload:{...operation.payload,amountMinor:9000}}});
+    expect(conflict.statusCode).toBe(409);
+    const history=await app.inject({method:"GET",url:"/api/v1/transactions",headers:{authorization:`Bearer ${token}`}});
+    expect(history.json<{items:Array<unknown>}>().items).toHaveLength(1);
+  });
+
+  it("keeps captured and imported transactions isolated to the authenticated user's accounts and categories",async()=>{
+    const owner=await createUserWithAccount();
+    const other=await createUserWithAccount();
+    const foodCategory=owner.categories.find(item=>item.name==="Food"&&item.category_type==="expense")!;
+    const response=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${other.token}`},payload:{transactionType:"expense",amountMinor:1000,currency:"INR",accountId:owner.accountId,categoryId:foodCategory.id,sourceType:"sms",sourceReference:"b".repeat(64),idempotencyKey:`sms:${"b".repeat(64)}`}});
+    expect(response.statusCode).toBe(400);
+    const importReference="d".repeat(64);
+    const importResponse=await app.inject({method:"POST",url:"/api/v1/transactions",headers:{authorization:`Bearer ${other.token}`},payload:{transactionType:"expense",amountMinor:1000,currency:"INR",accountId:owner.accountId,categoryId:foodCategory.id,sourceType:"import",sourceReference:importReference,idempotencyKey:`import:${importReference}`}});
+    expect(importResponse.statusCode).toBe(400);
+    const otherHistory=await app.inject({method:"GET",url:"/api/v1/transactions",headers:{authorization:`Bearer ${other.token}`}});
+    expect(otherHistory.json<{items:Array<unknown>}>().items).toHaveLength(0);
+  });
+
+  it("posts transfers atomically and rejects conflicting transfer replays",async()=>{
+    const user=await createUserWithAccount();
+    const second=await app.inject({method:"POST",url:"/api/v1/accounts",headers:{authorization:`Bearer ${user.token}`},payload:{name:"Savings",accountType:"bank",currency:"INR",openingBalanceMinor:0,ownershipConfirmed:true}});
+    const toAccountId=second.json<{id:string}>().id;
+    const payload={fromAccountId:user.accountId,toAccountId,amountMinor:10000,currency:"INR",idempotencyKey:"transfer-replay"};
+    const first=await app.inject({method:"POST",url:"/api/v1/transfers",headers:{authorization:`Bearer ${user.token}`},payload});
+    expect(first.statusCode).toBe(201);
+    const replay=await app.inject({method:"POST",url:"/api/v1/transfers",headers:{authorization:`Bearer ${user.token}`},payload});
+    expect(replay.statusCode).toBe(200);
+    const conflict=await app.inject({method:"POST",url:"/api/v1/transfers",headers:{authorization:`Bearer ${user.token}`},payload:{...payload,amountMinor:11000}});
+    expect(conflict.statusCode).toBe(409);
+    const [fromBalance,toBalance]=await Promise.all([
+      app.inject({method:"GET",url:`/api/v1/accounts/${user.accountId}/balance`,headers:{authorization:`Bearer ${user.token}`}}),
+      app.inject({method:"GET",url:`/api/v1/accounts/${toAccountId}/balance`,headers:{authorization:`Bearer ${user.token}`}})
+    ]);
+    expect(fromBalance.json<{balanceMinor:number}>().balanceMinor).toBe(90000);
+    expect(toBalance.json<{balanceMinor:number}>().balanceMinor).toBe(10000);
   });
 });

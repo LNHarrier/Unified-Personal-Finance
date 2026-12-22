@@ -3,7 +3,7 @@
 
 **Project:** Unified Personal Finance Management Application  
 **Project version:** 1.0  
-**Document status:** Master Specification — Initial Baseline  
+**Document status:** Living master specification — requirements and implementation status
 **Target market:** India  
 **Default currency:** INR (₹)  
 **Platforms:** Web Application + Android Application  
@@ -21,50 +21,50 @@
 1. Product Vision
 2. Product Objectives
 3. Product Principles
-4. Reference Applications
-5. Target Users
-6. Complete Application Modules
-7. User Registration and Onboarding
-8. Financial Account Management
-9. Opening Balance Management
-10. Accounting and Ledger Architecture
-11. Income Management
-12. Expense Management
-13. Transfer Management
-14. Transaction Management
-15. Categories and Payees
-16. Dashboard and Financial Overview
-17. Budget Management
-18. Recurring Transactions
-19. Loan Management
-20. EMI Management
-21. Credit Card Management
-22. Debt and Liability Management
-23. Bank Statement Import
-24. UPI and Notification-Based Expense Capture
-25. Financial Reports and Analytics
-26. Search, Filters and Transaction Editing
-27. Multi-Device Synchronization
-28. Web Application Requirements
-29. Android Application Requirements
-30. Backend Architecture
-31. Complete Database Design
-32. Complete API Requirements
-33. Financial Business Rules
-34. Security and Privacy
-35. Error Handling and Audit Logging
-36. Notifications and Reminders
-37. Remote Configuration
-38. Data Export and Backup
-39. Non-Functional Requirements
-40. Complete Testing Strategy
-41. Financial Regression Scenarios
-42. Acceptance Criteria
-43. Technology Stack
-44. Project Folder Structure
-45. Development Phases
-46. Definition of Done
-47. Future Enhancements
+4. Target Users
+5. Complete Application Modules
+6. User Registration and Onboarding
+7. Financial Account Management
+8. Opening Balance Management
+9. Accounting and Ledger Architecture
+10. Income Management
+11. Expense Management
+12. Transfer Management
+13. Transaction Management
+14. Categories and Payees
+15. Dashboard and Financial Overview
+16. Budget Management
+17. Recurring Transactions
+18. Loan Management
+19. EMI Management
+20. Credit Card Management
+21. Debt and Liability Management
+22. Bank Statement Import
+23. UPI and Android Notification-Based Expense Capture
+24. Financial Reports and Analytics
+25. Search, Filters and Transaction Editing
+26. Multi-Device Synchronization
+27. Web Application Requirements
+28. Android Application Requirements
+29. Backend Architecture
+30. Complete Database Design
+31. Complete API Requirements
+32. Financial Business Rules
+33. Security and Privacy
+34. Error Handling and Audit Logging
+35. Notifications and Reminders
+36. Remote Configuration
+37. Data Export and Backup
+38. Non-Functional Requirements
+39. Complete Testing Strategy
+40. Financial Regression Scenarios
+41. Acceptance Criteria
+42. Technology Stack
+43. Project Folder Structure
+44. Development Phases
+45. Definition of Done
+46. Future Enhancements
+47. Implementation Constraints
 48. Final Product Vision
 
 ---
@@ -289,16 +289,26 @@ The application must eventually contain the following modules.
 
 ## 6.1 Registration
 
-Users should be able to register using an approved authentication method.
+For the current development phase, registration collects the user's display name, mobile
+number in E.164 format, email address and password (at least 12 characters and at most
+72 UTF-8 bytes, matching bcrypt's input limit). Email and mobile number must each be
+unique. Registration and sign-in use email/password; no OTP is
+sent and no paid SMS authentication provider is required. New mobile numbers are stored
+as unverified contact information. Neither a phone number nor an email address proves
+ownership of a financial account. A verification provider can be added in a later phase.
 
-Initial options:
+Authenticated sessions remain valid while used: the server slides a 30-day inactivity
+window forward as the user makes requests, and logout revokes the session immediately.
+Web tokens are held in tab-scoped session storage, so closing the browser tab ends that
+client's session; a stale/expired API response clears the token and returns the Web app
+to sign-in. Previously issued seven-day tokens remain subject to their original expiry;
+sign in again once after upgrading to receive the rolling-session token.
 
-- Email and password.
-- Email verification.
-- Password recovery.
-- Session management.
-
-Social sign-in can be added later.
+Existing email/password sign-in continues to access the same user profile and financial
+records; registration never creates replacement profiles for existing accounts. From
+**More → Account security** on Web or Android, an authenticated user can add or change
+their mobile number after confirming their current password. This preserves the existing
+profile and account records and does not mark the number verified.
 
 ## 6.2 User profile
 
@@ -306,7 +316,8 @@ Required information:
 
 - User ID.
 - Display name.
-- Email.
+- Mobile number and email address. Registration leaves both unverified; legacy
+  `phone_verified_at` values are preserved, while email verification is not implemented.
 - Preferred currency.
 - Country.
 - Time zone.
@@ -324,15 +335,12 @@ Default configuration for the initial India-focused product:
 
 ## 6.3 Onboarding workflow
 
-1. User registers.
-2. User verifies their account.
-3. User selects personal preferences.
-4. User chooses the primary currency.
-5. User creates their first financial account.
-6. User enters an opening balance, if applicable.
-7. User optionally creates additional accounts.
-8. User optionally configures salary and recurring payments.
-9. User enters the dashboard.
+1. User registers with name, mobile number, email and password, or signs in with email and password.
+2. User optionally scans SMS for account suggestions and reviews/attests each account.
+3. User may manually link a tracking account or skip account setup.
+4. User selects personal preferences and primary currency.
+5. User optionally enters opening balances and configures recurring payments.
+6. User enters the dashboard.
 
 ## 6.4 Clean ledger requirement
 
@@ -347,6 +355,27 @@ Opening balances must not be treated as new salary or income.
 Track onboarding status so users can resume unfinished setup.
 
 Do not force users to create every possible account or financial module during registration.
+
+## 6.6 Account discovery and linking
+
+After authentication, users can optionally authorize an on-device Android SMS scan to
+suggest supported banks and cards from financial-message sender details and masked account
+digits. Users review each suggestion and attest that they own or are authorized to track
+it before it is linked to their existing profile. Users can also add a manual tracking
+account when SMS discovery does not identify it.
+
+SMS-derived account suggestions are parsed locally; raw SMS text is never uploaded or
+stored as account data. SMS permission or contact details do not independently prove account
+ownership, so discovery never creates or links an account without explicit user action
+and ownership attestation. Duplicate institution/type/masked-number links are treated as
+duplicates. Manual accounts are tracking records only and do not connect to a bank.
+
+Account Aggregator (AA) linking is not currently configured. Future AA support must use
+an authorized FIU/AA integration, provider-hosted consent and revocation, and verified
+provider responses. Do not represent an SMS suggestion or a manually entered account as
+an AA-connected account. The provider contract in `apps/api/src/accountAggregator.ts`
+defines consent initiation, account retrieval and consent revocation; no provider is
+registered or enabled until a compliant partnership is configured.
 
 ---
 
@@ -427,6 +456,16 @@ Current liability = Opening liability + Credits - Debits
 The accounting engine must define and consistently apply the debit/credit convention.
 
 Do not independently increment and decrement stored account balances from multiple API endpoints.
+
+## 7.5 Account discovery and linking
+
+Account records retain their discovery source (`manual` or `sms`) and whether the user
+confirmed authority to track the account. Only masked account digits may be stored.
+Complete account numbers, banking credentials, and raw SMS bodies must not be stored.
+Account creation remains a user-confirmed tracking action; discovered account suggestions
+must never auto-create ledger accounts or transactions. The account API requires an
+explicit `ownershipConfirmed: true` attestation and records the confirmation method and
+timestamp with the account.
 
 ---
 
@@ -1361,22 +1400,14 @@ Unmatched differences must be visible for review.
 
 ## 20.6 Implemented card workflow and current limitations
 
-The current application supports recording a purchase as an expense against the
-credit-card liability account, viewing the ledger-derived outstanding and
-available limit, and recording full or partial bill payments from a same-currency
-bank or cash account. A bill payment reduces the liability and is recorded as a
-transfer; it does not create a second expense. The card list calculation includes
-posted ledger entries only.
-
-The Web app also provides a current-month statement view with opening and
-closing liability balances and dated ledger movements, including bill payments.
-The API supports a caller-selected inclusive date range through
-`GET /credit-cards/:id/statement?from=YYYY-MM-DD&to=YYYY-MM-DD`.
-
-Automatic billing-cycle generation, minimum-due calculations, and statement
-reconciliation against imported rows are not implemented yet. Statement day and
-due day are stored as card metadata, not used to generate reminders or billing
-periods.
+The current API can create/list credit-card metadata and treat a credit-card
+account as a liability in the shared ledger. It does not currently expose card
+statement, available-limit, or bill-payment workflows. The upcoming-payment list
+uses the configured due day and current ledger liability as an estimate; it is
+not an issuer statement balance or minimum due. Statement-day metadata is stored
+but not used for billing-cycle calculations or reconciliation. Existing
+liability opening entries are not automatically rewritten when account logic is
+corrected; review legacy card/loan opening balances before relying on them.
 
 ---
 
@@ -1423,7 +1454,7 @@ This is a major feature.
 
 Support should be implemented through separate parsers and a common normalized transaction model.
 
-Current implementation status: the web app parses CSV, XLS, XLSX, and selectable-text PDF statements into the common normalized row model, then uses the existing history, preview, approval, confirmation, and cancellation workflow. Parsing is performed in the browser; the source file is not uploaded. Files are limited to 10 MB, imports to 2,000 rows, and PDFs to 100 pages. Scanned PDFs and OCR are not supported. Spreadsheet imports need recognizable date, description, and debit/credit or signed-amount columns. PDF rows that cannot be classified unambiguously are rejected rather than guessed. CSV dates accept ISO and day-first formats such as `DD-MM-YYYY` and `DD/MM/YYYY`; invalid dates remain rejected for review. Numeric running-balance columns are checked against transaction movements, with an implied opening balance and reported closing balance. Discrepancies are shown and require explicit acknowledgement before posting; balances are never automatically adjusted. Separate opening/closing summary-only values and balances using non-numeric DR/CR suffixes are not supported.
+Current implementation status: the Web app supports CSV expense reports with a transaction table matching the Axio export layout. Parsing happens in the browser; report preamble metadata is ignored and the original file is never uploaded. Files are limited to 10 MB and 2,000 transaction rows. Day-first (`DD-MM-YYYY`, `DD/MM/YYYY`) and ISO dates are accepted; report times are interpreted as India Standard Time and amounts as INR. Rows marked as neither expense nor income are excluded with an explanation, while malformed dates, amounts and directions remain visible for review. If the CSV has a source account, users can explicitly consent to add an unmatched account as a masked manual tracker; if account data is missing, selected rows can be mapped together to an existing account. XLS, XLSX, PDF, arbitrary bank CSV layouts, statement-balance reconciliation, persistent import batches and a separate import-history screen are not implemented.
 
 ## 22.2 Import page
 
@@ -1439,9 +1470,11 @@ It should include:
 - Review duplicates.
 - Review errors.
 - Confirm import.
-- View import history.
+- View imported transactions in transaction history (persistent batch history is not implemented yet).
 
 ## 22.3 Import workflow
+
+The workflow below is the target architecture. The current Web implementation parses the supported CSV locally, previews and maps rows, then posts each approved transaction through the authenticated transaction API. The source file and its report metadata are not sent to the server. Each row uses a SHA-256 source reference and user-scoped idempotency key so repeated imports can be safely retried. There is no import-batch or import-row storage yet; failed rows can be retried from the current browser session.
 
 1. User selects an account.
 2. User uploads a statement.
@@ -1593,6 +1626,52 @@ The Android implementation currently supports notifications from Google Pay, Pay
 
 Notification access is Android-specific.
 
+## 23.7 SMS-based transaction detection (Android)
+
+SMS capture is optional and is enabled only after a plain-language disclosure and
+Android runtime permission grant. It is intended for transaction messages in a personal
+finance app; Google Play treats SMS permissions as restricted and requires a Play Console
+permissions declaration and review for the SMS-based money-management use case. Approval
+is not guaranteed. Do not publish a build with SMS permissions until Play has approved the
+declaration, and remove the permissions if the app is not eligible.
+
+When enabled, the app scans at most 500 inbox messages from the prior 30 days once, then
+processes incoming SMS broadcasts in the background. Parsing and filtering happen on-device.
+The parser extracts likely amount, currency, date, debit/credit direction, merchant, masked
+sender/account hint and a deterministic category suggestion. OTPs, promotional messages,
+ambiguous balance alerts and messages without a clear transaction signal are ignored.
+Candidate records are encrypted with an Android Keystore key, capped at 200, and expire
+after 30 days. Raw message bodies are never persisted or uploaded. A message fingerprint
+prevents the same candidate from being queued twice.
+
+Automatic posting is a separate, explicit opt-in. The user selects a default account; the
+app maps parser category suggestions to that user's categories and stores the sync token,
+owner ID, account and category mapping encrypted with Android Keystore. New candidates are
+bound to the signed-in user at capture time. A connected-network WorkManager job verifies
+the token's user through `/api/v1/users/me` before posting, then sends a normalized
+operation through `/api/v1/sync/operations`. It uses the SMS fingerprint as both the
+source reference and idempotency key. Backend transaction, journal and audit writes are
+atomic; repeat operations return the original result, while conflicting key reuse is
+rejected. Only acknowledged candidates are removed from the local queue.
+
+Offline candidates remain encrypted and are retried with exponential backoff when
+connectivity returns. Authentication, validation and account/category errors remain visible
+for review; retrying after sign-in refreshes the encrypted credential. A candidate captured
+under a different or unknown user is never silently reassigned. SMS text is never uploaded.
+The Web dashboard refreshes while visible and on focus; Android dashboard, account balances
+and transaction history refresh on focus, app resume and periodically while active.
+Automatic sync can be disabled independently of capture. Without automatic sync, users can
+edit and explicitly confirm individual candidates; manual transaction entry remains
+available if permission is declined. This feature requires a native Android build and is
+unavailable in Expo Go.
+
+The Accounts screen also offers an explicit scan for account hints in the same recent
+inbox window. Institution aliases, account type and last-four masking are identified
+on-device; only the reviewed institution, type and masked suffix are sent if the user
+chooses to link a suggestion. The recognized-institution list is a best-effort parser,
+not an institution verification service. Users can instead add a manual tracking
+account. SMS access is never treated as proof of bank-account ownership.
+
 ---
 
 # 24. FINANCIAL REPORTS AND ANALYTICS
@@ -1728,7 +1807,10 @@ Users may be allowed to draft transactions offline.
 
 Offline drafts must not be treated as posted financial records until the server validates and accepts them.
 
-The mobile app provides an encrypted SQLCipher-backed outbox and caches account/category reference data for the signed-in user. It can queue new expenses, income, transfers, and user-confirmed notification transactions while offline; queued operations are replayed when connectivity returns or the app is foregrounded. Server idempotency keys protect retries. The queue displays pending and rejected operations, and rejected items can be discarded. Offline edits to existing records and offline statement-import processing are not supported.
+General offline transaction drafting and synchronization are not currently available in
+the Mobile screens. The SMS-capture module source includes a local candidate queue and
+retry hooks, but the Android Gradle project is absent from this worktree, so native
+storage protection, background retry, and physical-device behavior cannot be verified.
 
 ---
 
@@ -1840,7 +1922,10 @@ Set-Location android
 .\gradlew.bat :app:assembleDebug
 ```
 
-The debug APK is written to `apps\mobile\android\app\build\outputs\apk\debug\app-debug.apk`. Re-run prebuild after changing Expo app configuration or native plugins.
+When an Android Gradle project is present, the debug APK is written to
+`apps\mobile\android\app\build\outputs\apk\debug\app-debug.apk`. The Gradle project is
+absent from the current worktree, so native builds and APK generation are unavailable until
+the project is regenerated with Expo prebuild.
 
 ## 28.7 Vercel web and API deployment
 
@@ -1856,19 +1941,67 @@ Configure these Vercel **Production** environment variables before deploying:
 
 The API rejects the local SQLite file, missing database token, weak JWT secret, and missing/non-HTTPS Web origin when `NODE_ENV=production`. The Vercel function initializes the current schema on cold start; run `npm run migrate -w apps/api` against the production database before deployment as well. Never put database credentials or `JWT_SECRET` in `VITE_*` variables.
 
-Android builds must set `EXPO_PUBLIC_API_URL` to the deployed API origin; the emulator default is for local development only.
+Android builds use the deployed Finova API origin by default. Override it with
+`EXPO_PUBLIC_API_URL` for another deployment or local development; cleartext HTTP is
+restricted to emulator loopback addresses for the SMS background worker.
+
+For local Web development, both `http://localhost:5173` and
+`http://127.0.0.1:5173` are allowed origins by default. Current registration and sign-in
+use credentials and do not send SMS; no OTP provider configuration is needed. Restart
+the API process after changing environment values.
+
+### New Relic API monitoring
+
+The API startup scripts preload the New Relic Node.js agent and its ESM instrumentation.
+Monitoring is opt-in and disabled by default. Configure these variables on the API
+service to enable it:
+
+- `NEW_RELIC_ENABLED=true`.
+- `NEW_RELIC_APP_NAME=Finova API`.
+- `NEW_RELIC_LICENSE_KEY`: store the key as a secret in the hosting provider; never commit it.
+- `NEW_RELIC_DISTRIBUTED_TRACING_ENABLED=true`.
+- `NEW_RELIC_LOG_LEVEL=warn` and `NEW_RELIC_LOG=stderr` for agent diagnostics.
+
+For local testing, copy `apps/api/.env.example` to the ignored `apps/api/.env`,
+set the values above and run `npm run dev -w apps/api`. The API scripts load that
+file before starting the agent. If port 3001 is already in use, set `PORT=3002`
+in the local environment file. Do not commit the `.env` file.
+
+The API emits `FinovaApiRequest` custom events with the method, registered route
+template, status, duration, timestamp and generated correlation ID. Server errors
+also emit `FinovaApiError` events and sanitized New Relic error notices. Each
+response includes an `x-correlation-id` header, exposed to the Web client.
+Request/response bodies, query strings, raw URLs, headers and user identifiers are
+not included; exception messages are stripped, SQL is obfuscated, and New Relic
+log forwarding and audit payload logging are disabled. If the license key is
+missing or telemetry recording fails, monitoring is disabled or skipped while API
+requests continue.
 
 ### Remaining implementation and release blockers
 
 - SQL persistence uses the current SQLite-compatible schema with a versioned baseline migration; future schema changes still need explicit incremental migrations.
-- Offline synchronization currently replays idempotent operations only. Device registration, change-feed/acknowledgement/status APIs, and conflict resolution are not implemented.
-- Recurring occurrences still require manual confirmation. Automated reminders, card billing-cycle/minimum-due calculations, and statement-to-card reconciliation are not implemented.
- - Recurring occurrences can now be explicitly confirmed and advanced from the Web/API.
-   Push/background automation, card minimum-due calculation and scanned-PDF OCR remain
-   external or release-hardening work.
-- Statement import supports CSV/XLS/XLSX and selectable-text PDF; scanned-PDF OCR and summary-only opening/closing balance reconciliation are not implemented.
+- Transaction and transfer operations are validated, idempotent and applied by
+  `/api/v1/sync/operations`; full device registration, change-feed/acknowledgement APIs and
+  multi-device conflict resolution remain unimplemented. SMS offline retry behavior cannot
+  be verified because native Android build files are absent from this worktree.
+- The Web and Android dashboards show a read-only 30-day in-app list of scheduled recurring
+  expenses, loan installments and credit-card dues. Card amounts are current ledger liability
+  estimates, not issuer statement/minimum amounts. Reminder state (snooze/paid/dismiss),
+  local notifications and push/background scheduling are not implemented.
+- Recurring occurrences require manual confirmation; no confirmation/advance API is currently
+  exposed. Card billing-cycle/minimum-due calculations and statement-to-card reconciliation
+  are not implemented.
+- Summary/category reports support optional local-date filters (the Web defaults to the
+  current month); without filters they return all-time totals. Date-filtered cash flow,
+  income/expense trend charts, net-worth history and exports remain to be implemented.
+- Statement import currently supports Axio-layout CSV with local parsing, row review/mapping and idempotent ledger posting; other CSV layouts, XLS/XLSX/PDF, batch history and balance reconciliation are not implemented.
 - Export currently provides transaction CSV only; full XLSX/PDF/JSON exports and a user data backup/restore workflow are not implemented.
 - Release checks still required: production database backup/restore, security and authorization review, performance/accessibility testing, full financial regression/UAT, and real-device Android notification testing.
+- Authenticated password changes re-check the current password and replace all sessions.
+  Account recovery/password reset remains unimplemented because email and phone are
+  unverified; configure a verified delivery channel before enabling reset endpoints.
+  Account Aggregator discovery requires an authorized FIU/AA partner, regulatory
+  integration, consent/revocation flow and security review.
 
 Vercel settings and credentials are account-specific and cannot be completed from the repository. Enter production secrets directly in Vercel; do not commit them or send them in chat.
 
@@ -1951,9 +2084,11 @@ The following is the logical target schema. Exact column types, constraints and 
 ## 30.1 users
 
 - id
-- email
+- email, nullable only for migrated legacy profiles
 - display_name
-- password_hash or identity_provider_reference
+- password_hash, nullable only for migrated legacy profiles
+- phone_number, unique; new and manually linked values are unverified
+- phone_verified_at, populated only after a future explicit verification flow
 - email_verified_at
 - default_currency
 - country
@@ -1990,6 +2125,9 @@ The following is the logical target schema. Exact column types, constraints and 
 - account_type
 - institution_name
 - masked_account_number
+- link_method (`manual` or `sms`)
+- ownership_confirmation_method
+- ownership_confirmed_at
 - currency
 - opening_date
 - status
@@ -2309,10 +2447,17 @@ Base path:
 
 ## 31.1 Authentication APIs
 
+Current registration requires display name, E.164 mobile number, email and password;
+sign-in uses email/password. New phone numbers are not verified. Registration creates the
+user profile, default categories and ledger accounts, but no financial accounts. The
+password-confirmed phone-link action updates the existing user profile only.
+
 | Method | Endpoint | Purpose |
 |---|---|---|
 | POST | /auth/register | Register user |
 | POST | /auth/login | Authenticate |
+| POST | /users/me/phone/link | Add or update mobile number after current-password confirmation; does not verify it |
+| POST | /users/me/password/change | Change password after current-password confirmation; revoke other sessions and return a replacement session |
 | POST | /auth/refresh | Refresh session |
 | POST | /auth/logout | End session |
 | POST | /auth/forgot-password | Request recovery |
@@ -2325,7 +2470,7 @@ Base path:
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | /accounts | List accounts |
-| POST | /accounts | Create account |
+| POST | /accounts | Create a manually entered or explicitly reviewed SMS tracking account |
 | GET | /accounts/:id | Account details |
 | PATCH | /accounts/:id | Update account metadata |
 | POST | /accounts/:id/archive | Archive account |
@@ -2416,6 +2561,7 @@ creating a rule does not automatically post a transaction.
 
 - GET /exports/transactions.csv
 - GET /reports/summary
+- GET /reports/insights
 - GET /reports/income
 - GET /reports/expenses
 - GET /reports/categories
@@ -2424,16 +2570,20 @@ creating a rule does not automatically post a transaction.
 - GET /reports/budgets
 - GET /reports/loans
 - GET /reports/net-worth
+- GET /reminders/upcoming
 
-The summary, income and expense endpoints accept optional inclusive `from` and
-`to` dates. Category and cash-flow reports use the same date range. Asset,
-liability and net-worth figures remain current balances.
-The transaction CSV export accepts the same supported filters as the transaction
-list and prefixes spreadsheet-formula-like text values before quoting CSV cells.
+This is the target report API contract. Currently implemented report routes are
+`/reports/summary`, `/reports/categories` and `/reports/insights`. Summary and
+category reports accept inclusive local-date `from`/`to` filters; the insights
+endpoint uses the configured time zone for month-to-date calculations.
+`/reminders/upcoming` returns a read-only next-30-days list. Other report routes
+and transaction CSV export remain outstanding.
+Summary totals are limited to the user's configured base currency because no
+foreign-exchange rates or conversion policy are integrated; other currencies are
+not combined as if they were equivalent.
 
-Transaction metadata edits are limited to description, category and payee;
-every successful update creates an audit-log entry. Posted amount and date
-changes must use a financial correction workflow rather than metadata editing.
+Transaction correction/reversal and metadata-edit audit APIs are also target
+requirements; only transaction creation and transfers are currently exposed.
 
 ## 31.11 Synchronization APIs
 
@@ -2604,8 +2754,11 @@ The application handles sensitive financial information.
 - Session expiry.
 - Refresh-token rotation where applicable.
 - Logout and revocation.
-- Account recovery.
-- Email verification where used.
+- Authenticated password change with current-password confirmation and revocation of
+  prior sessions.
+- Account recovery and email verification remain unavailable until a verified delivery
+  channel/provider is configured; do not treat the unverified phone number as a recovery
+  identity.
 
 ## 33.2 Authorization
 
@@ -3428,13 +3581,13 @@ Tasks:
 4. [x] Selectable-text PDF extraction.
 5. [x] Normalization.
 6. [x] Import staging.
-7. [x] Duplicate-file detection.
-8. [x] Preview screen.
-9. [x] User confirmation.
-10. [x] Running-balance reconciliation and implied opening/closing balance comparison.
-11. [x] Import history.
+7. [x] Axio CSV row fingerprints and idempotent retry protection.
+8. [x] Preview screen with editable account/category mapping and exclusions.
+9. [x] User confirmation through the existing authenticated transaction API.
+10. [ ] XLS, XLSX, PDF and additional bank CSV formats.
+11. [ ] Persistent staging, import-batch history and statement-balance reconciliation.
 
-Current implementation covers parsing, running-balance reconciliation, review, and import history. Scanned-PDF OCR and separate opening/closing summary-only reconciliation remain outstanding.
+Current implementation is limited to browser-side Axio-compatible CSV parsing, review, mapping and ledger posting. Import batches, duplicate-file history, running-balance reconciliation and other file formats remain outstanding.
 
 ## PHASE 9 — ANDROID AUTOMATION
 
@@ -3449,7 +3602,8 @@ Tasks:
 7. [x] User confirmation.
 8. [x] Sync to backend.
 
-The local module is linked and the Android project is generated. A debug APK has been built at `apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`. Device-level notification testing remains outstanding.
+SMS capture source is present, but the Android Gradle project is absent from the current
+worktree. Native build and device-level notification testing therefore remain outstanding.
 
 Optional notification-assisted expense capture.
 
@@ -3547,35 +3701,73 @@ These are future capabilities, not prerequisites for the first working release.
 
 Public Axio PFM material emphasizes spend tracking and categorization, spending limits
 with timely alerts, personalized financial tips, and detailed spend analytics. The
-repository already implements the accounting backbone, account balances, transaction
-history, category reports, budget limits, recurring rules, loan schedules, credit-card
-statements and Android notification candidates. The following areas remain missing or
-partial and should be developed in this order:
+repository implements the accounting backbone, account balances, transaction history,
+category reports, budget utilization, recurring rules, basic loan schedules and credit-card
+metadata. SMS capture source exists, but native Android build/device behavior is not
+verified in the current worktree. The following areas remain missing or partial and should
+be developed in this order:
 
-1. [Implemented baseline] Unified upcoming-bill reminders for recurring payments, loan EMIs and
-   credit-card due dates. Reuse existing recurring-rule, installment and card metadata;
-   add reminder state for snooze, dismiss and paid/completed actions.
-2. [Implemented baseline] Smart categorization and merchant/payee learning. Start with deterministic
-   normalized-payee rules and confirmation, then add optional probabilistic suggestions.
-3. [Implemented baseline] Spending insights and overspend alerts. Existing budget and
-   category-report APIs with month-over-month, category trend and anomaly results.
-4. [Implemented baseline] Split expenses and shared household ledgers. Equal/custom shares,
-   participant balances and settlement state are implemented without changing the accounting
-   ledger for third-party balances.
-5. [Implemented baseline] Subscription detection and bill calendar aggregation. Repeated
-   monthly merchant charges are detected with average amount, last-paid date and next
-   expected date; a full bill calendar can reuse the reminder system.
-6. [Implemented baseline] Offline and multi-device synchronization. Idempotent replay,
-   device registration, operation status/acknowledgement, change-feed reads and key
-   conflict detection are implemented; full conflict merge policies remain a later phase.
-7. [Implemented baseline] Statement import and card reconciliation. CSV/XLS/XLSX/text-PDF
-   parsing, staged review, running-balance reconciliation and card statements are implemented.
-   Scanned-PDF OCR and minimum-due/billing-cycle automation remain release work.
-8. [Implemented baseline] Budget alerts and recurring confirmation. Budgets calculate
-   utilization and deterministic alert insights; recurring occurrences can be explicitly
-   confirmed and advance their next due date. Push/background scheduling remains external.
-9. [Implemented baseline] Transaction JSON/CSV export and JSON backup download. CSV/XLSX/PDF
-   formatting and encrypted restore workflows remain for final release hardening.
+### Axio-style interface baseline
+
+The Web and Android interfaces use the Axio-style PFM structure: one financial overview,
+accounts, transaction activity, budgets and reports, with less-used capabilities consolidated
+under a More hub. Both clients support coordinated light and dark visual systems while
+retaining their existing frameworks, accounting workflows and data APIs. The interface
+avoids loan-first or credit-product marketing as the primary personal-finance experience.
+Dashboard balances, income, expenses, spending, budgets, reminders and insights are derived
+from backend responses; the authentication illustration is decorative and contains no sample
+financial amounts.
+
+### 46.2 Application-wide interface redesign status
+
+| Platform | Implemented screens and shared behavior | Known UI/product gaps |
+| --- | --- | --- |
+| Web | Authentication; responsive navigation with collapsible desktop sidebar and mobile bottom navigation; Overview with available balance, separate income/expense cards, spending categories, account breakdown, cash flow, savings rate, recent activity, upcoming payments and deterministic insights; account search/type filters; transaction search/type/account filters and read-only details; budgets; date-filtered reports; CSV Imports; More with appearance, security, password and phone settings. | Transaction editing is not exposed by the existing API. Dedicated salary setup, detailed card billing-cycle/statement management, loan/EMI workflows and recovery delivery depend on backend/provider work; they are not represented as completed screens. |
+| Android (Expo) | Light/dark theme preference; Home, Activity, Add, Budgets and More tabs; account linking and SMS discovery/review; transaction entry, search, date/type/account filters, sorting and details; budget creation and utilization analytics; available balance, cash flow, spending, payment reminders and reports with interactive charts; More links to read-only cards, loan/installment, bill/reminder and insight views using existing APIs; security and sync flows retained. | Native Android build/device validation is blocked because the Android Gradle project is absent from this worktree. Transaction editing, salary setup, card/loan creation and payment management, category-specific budget allocation, and provider-dependent recovery are not complete. |
+
+The redesign uses responsive layouts, accessible focus styling, reduced-motion support,
+loading skeletons, interactive report/category controls and subtle transitions. The Web
+production build, API/Web tests, and Android TypeScript build pass. These checks do not
+replace native-device, accessibility or authenticated visual acceptance testing.
+
+Mutation controls use stable submit keys or in-flight locks so repeated taps do not create
+duplicate accounts or transactions. Web refreshes are deduplicated while a request is in
+flight, and long-running mobile saves are disabled until completion.
+
+1. [Partial] Web and Android show a read-only 30-day upcoming-payment list from existing
+   recurring rules, installment schedules and credit-card due dates. Snooze/paid/dismiss
+   state, overdue handling and native/push notification delivery are not implemented.
+2. [Not implemented] Merchant learning and smart categorization. Transactions can be
+   categorized manually; normalized-payee learning and suggestion feedback are absent.
+3. [Partial] Deterministic month-to-date budget-threshold and top-category insights now
+   power Web and Android dashboards. Web summary/category reports support a selected date
+   range. Month-over-month anomaly detection and AI-generated recommendations remain
+   outstanding.
+4. [Not implemented] Split expenses and shared household ledgers.
+5. [Not implemented] Subscription detection and consolidated recurring-bill calendar.
+6. [Partial] An idempotent transaction/transfer sync operation exists; device registration,
+   change feeds, acknowledgements and a complete offline conflict workflow are absent.
+7. [Partial] Axio-layout CSV import is a browser-side preview-and-post workflow. Persistent
+   import batches, supported formats beyond CSV and statement reconciliation are absent.
+8. [Partial] Budget definitions and utilization exist; push alerts, scheduled reminders and
+   recurring-occurrence confirmation are absent.
+9. [Partial] Transaction list/export and backup support are incomplete; full CSV/JSON
+   export and encrypted restore have not been validated.
+10. [Partial, release-blocked] SMS detection/sync code exists in the Mobile source and uses
+    on-device filtering plus backend idempotency. The Android Gradle project is absent from
+    this worktree, so native build, WorkManager behavior and physical-device/offline
+    validation cannot be confirmed. Google Play approval also remains required.
+11. [Partial] Credential registration/sign-in, unique email/mobile, rolling sessions,
+    logout, password change and phone linking are implemented. Account recovery/email
+    verification are blocked on a verified delivery provider; Account Aggregator needs an
+    authorized partnership and consent integration.
+
+The current API exposes basic account, category, transaction, transfer, budget, loan,
+installment, card, recurring-rule, summary/category-report, insights and upcoming-payment
+routes. The detailed API
+catalog above is a target specification, not a claim that every listed endpoint exists.
+Salary configuration, transaction correction/reversal, split expenses, reminder delivery,
+Gmail ingestion, advanced reporting and AI-generated recommendations remain outstanding.
 
 The roadmap avoids duplicating the existing ledger, transaction, budget or card modules.
 Axio-inspired features must remain presentation and workflow layers over the authoritative

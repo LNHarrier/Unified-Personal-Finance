@@ -1,95 +1,106 @@
-import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import {useCallback,useState} from "react";
+import {AppState,Pressable,SafeAreaView,ScrollView,StyleSheet,Text,View} from "react-native";
+import {Ionicons} from "@expo/vector-icons";
+import {router,useFocusEffect} from "expo-router";
 import * as SecureStore from "expo-secure-store";
-import { router } from "expo-router";
-
-const API_URL = process.env.EXPO_PUBLIC_API_URL ?? "http://10.0.2.2:3001";
-
-export default function Dashboard() {
-  const [summary, setSummary] = useState({ assetsMinor: 0, liabilitiesMinor: 0, netWorthMinor: 0, incomeMinor: 0, expenseMinor: 0 });
-  const [reminders, setReminders] = useState<Array<{ key: string; title: string; dueDate: string; amountMinor: number; currency: string }>>([]);
-  const [insights, setInsights] = useState<{ savingsRate: number; expenseChangePercent: number; topCategory: { categoryName: string } | null; alerts: Array<{ title: string; message: string }> } | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    SecureStore.getItemAsync("upf_token").then(async (token) => {
-      if (!token) return;
-      const headers = { Authorization: `Bearer ${token}` };
-      const [summaryResponse, reminderResponse, insightResponse] = await Promise.all([
-        fetch(`${API_URL}/api/v1/reports/summary`, { headers }),
-        fetch(`${API_URL}/api/v1/reminders/upcoming`, { headers }),
-        fetch(`${API_URL}/api/v1/reports/insights`, { headers }),
-      ]);
-      if (!summaryResponse.ok || !reminderResponse.ok || !insightResponse.ok) throw new Error("Unable to load dashboard.");
-      setSummary(await summaryResponse.json());
-      const reminderData = await reminderResponse.json() as { items: typeof reminders };
-      setReminders(reminderData.items.slice(0, 5));
-      setInsights(await insightResponse.json());
-    }).catch((cause) => setError(cause instanceof Error ? cause.message : "Unable to load dashboard."));
-  }, []);
-  const money = (minor: number) => `₹${(minor / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
-  const signOut = async () => {
-    const token = await SecureStore.getItemAsync("upf_token");
-    if (token) {
-      await fetch(`${API_URL}/api/v1/auth/logout`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: "{}",
-      });
-    }
-    await SecureStore.deleteItemAsync("upf_token");
-    await SecureStore.deleteItemAsync("upf_user_id");
-    router.replace("/");
-  };
-  return (
-    <SafeAreaView style={styles.safe}>
-      <View style={styles.header}><View><Text style={styles.eyebrow}>PERSONAL FINANCE</Text><Text style={styles.title}>Dashboard</Text></View><Pressable onPress={signOut}><Text style={styles.signOut}>Sign out</Text></Pressable></View>
-      {error ? <Text style={styles.error}>{error}</Text> : null}
-      <View style={[styles.card, styles.primary]}>
-        <Text style={styles.labelLight}>Net worth</Text>
-        <Text style={styles.valueLight}>{money(summary.netWorthMinor)}</Text>
-      </View>
-      <View style={styles.row}>
-        <View style={styles.card}><Text style={styles.label}>Assets</Text><Text style={styles.value}>{money(summary.assetsMinor)}</Text></View>
-        <View style={styles.card}><Text style={styles.label}>Liabilities</Text><Text style={styles.value}>{money(summary.liabilitiesMinor)}</Text></View>
-      </View>
-      {insights && <View style={[styles.card, styles.reminderCard]}>
-        <Text style={styles.sectionTitle}>Financial insights</Text>
-        <Text style={styles.label}>Savings rate · <Text style={styles.reminderTitle}>{insights.savingsRate}%</Text></Text>
-        <Text style={styles.label}>Expense change · <Text style={styles.reminderTitle}>{insights.expenseChangePercent > 0 ? "+" : ""}{insights.expenseChangePercent}%</Text></Text>
-        {insights.topCategory && <Text style={styles.label}>Top category · <Text style={styles.reminderTitle}>{insights.topCategory.categoryName}</Text></Text>}
-        {insights.alerts.slice(0, 2).map((alert) => <Text key={alert.title} style={styles.insightAlert}>{alert.title}: {alert.message}</Text>)}
-      </View>}
-      <View style={[styles.card, styles.reminderCard]}>
-        <Text style={styles.sectionTitle}>Upcoming payments</Text>
-        {reminders.map((reminder) => <View key={reminder.key} style={styles.reminderRow}>
-          <View style={styles.reminderText}><Text style={styles.reminderTitle}>{reminder.title}</Text><Text style={styles.label}>Due {reminder.dueDate}</Text></View>
-          <Text style={styles.reminderAmount}>{money(reminder.amountMinor)}</Text>
-        </View>)}
-        {reminders.length === 0 && <Text style={styles.label}>No upcoming bills or EMI reminders.</Text>}
-      </View>
-    </SafeAreaView>
-  );
+import {adaptThemeColors,useFinovaStyles,useFinovaTheme}from "../../src/theme";
+import {CashFlowChart,DonutChart,NetWorthChart,type FinanceTrend}from "../../src/Charts";
+const API_URL=process.env.EXPO_PUBLIC_API_URL??"https://unified-personal-finance.onrender.com";
+const money=(minor:number,currency="INR")=>new Intl.NumberFormat("en-IN",{style:"currency",currency,maximumFractionDigits:2}).format(minor/100);
+const merchantMark=(value:string)=>value.trim().split(/\s+/).slice(0,2).map(part=>part[0]).join("").toUpperCase()||"₹";
+export default function Overview(){
+  const {colors}=useFinovaTheme();
+  const styles=useFinovaStyles(colors=>adaptThemeColors(baseStyles,colors));
+  const [summary,setSummary]=useState({assetsMinor:0,liabilitiesMinor:0,netWorthMinor:0,incomeMinor:0,expenseMinor:0,currency:"INR"});
+  const [transactions,setTransactions]=useState<Array<{id:string;description?:string;transaction_type:string;amount_minor:number;currency:string}>>([]);
+  const [categories,setCategories]=useState<Array<{category_name:string;amount_minor:number;currency:string}>>([]);
+  const [accounts,setAccounts]=useState<Array<{id:string;name:string;account_type:string;currency:string;balanceMinor:number}>>([]);
+  const [budgets,setBudgets]=useState<Array<{id:string;name:string;total_limit_minor:number;spent_minor:number;currency:string}>>([]);
+  const [insight,setInsight]=useState<{title:string;description:string}|null>(null);
+  const [reminders,setReminders]=useState<Array<{id:string;type:string;title:string;dueDate:string;amountMinor:number;currency:string;accountName:string}>>([]);
+  const [trends,setTrends]=useState<FinanceTrend[]>([]);
+  const [trendCurrency,setTrendCurrency]=useState("INR");
+  const [error,setError]=useState("");
+  const refresh=useCallback(async()=>{
+    const token=await SecureStore.getItemAsync("finova_token");
+    if(!token)return;
+    const headers={Authorization:`Bearer ${token}`};
+    const [summaryResponse,transactionResponse,categoryResponse,insightResponse,reminderResponse,accountResponse,budgetResponse,trendResponse]=await Promise.all([
+      fetch(`${API_URL}/api/v1/reports/summary`,{headers}),
+      fetch(`${API_URL}/api/v1/transactions?limit=6`,{headers}),
+      fetch(`${API_URL}/api/v1/reports/categories`,{headers}),
+      fetch(`${API_URL}/api/v1/reports/insights`,{headers}),
+      fetch(`${API_URL}/api/v1/reminders/upcoming`,{headers}),
+      fetch(`${API_URL}/api/v1/accounts`,{headers}),
+      fetch(`${API_URL}/api/v1/budgets`,{headers}),
+      fetch(`${API_URL}/api/v1/reports/trends?months=6`,{headers})
+    ]);
+    if(!summaryResponse.ok||!transactionResponse.ok||!categoryResponse.ok||!insightResponse.ok||!reminderResponse.ok||!accountResponse.ok||!budgetResponse.ok||!trendResponse.ok)throw new Error("Unable to load overview.");
+    setSummary(await summaryResponse.json());
+    const transactionData=await transactionResponse.json()as {items:typeof transactions};
+    setTransactions(transactionData.items);
+    const categoryData=await categoryResponse.json()as {items:typeof categories};
+    setCategories(categoryData.items.slice(0,6));
+    const insightData=await insightResponse.json()as {items:Array<{title:string;description:string}>};
+    setInsight(insightData.items[0]??null);
+    const reminderData=await reminderResponse.json()as {items:typeof reminders};
+    setReminders(reminderData.items);
+    const accountData=await accountResponse.json()as {items:Array<Omit<(typeof accounts)[number],"balanceMinor">>};
+    const accountsWithBalances=await Promise.all(accountData.items.map(async account=>{
+      const balanceResponse=await fetch(`${API_URL}/api/v1/accounts/${account.id}/balance`,{headers});
+      if(!balanceResponse.ok)throw new Error("Could not load account balances.");
+      const balance=await balanceResponse.json()as {balanceMinor:number};
+      return {...account,balanceMinor:balance.balanceMinor};
+    }));
+    setAccounts(accountsWithBalances);
+    const budgetData=await budgetResponse.json()as {items:typeof budgets};
+    setBudgets(budgetData.items);
+    const trendData=await trendResponse.json()as {currency:string;items:FinanceTrend[]};
+    setTrends(trendData.items);setTrendCurrency(trendData.currency);
+    setError("");
+  },[]);
+  useFocusEffect(useCallback(()=>{
+    const load=()=>{void refresh().catch(cause=>setError(cause instanceof Error?cause.message:"Unable to load overview."))};
+    load();
+    const interval=setInterval(()=>{if(AppState.currentState==="active")load()},30_000);
+    const subscription=AppState.addEventListener("change",state=>{if(state==="active")load()});
+    return ()=>{clearInterval(interval);subscription.remove()};
+  },[refresh]));
+  const availableBalanceMinor=accounts.filter(account=>(account.account_type==="bank"||account.account_type==="cash")&&account.currency.toUpperCase()===summary.currency.toUpperCase()).reduce((total,account)=>total+account.balanceMinor,0);
+  const orderedCategories=[...categories].filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase()).sort((left,right)=>right.amount_minor-left.amount_minor);
+  const categoryTotal=orderedCategories.reduce((total,item)=>total+item.amount_minor,0);
+  const periodBudgets=budgets.filter(item=>item.currency.toUpperCase()===summary.currency.toUpperCase());
+  const budgetLimit=periodBudgets.reduce((total,item)=>total+item.total_limit_minor,0);
+  const budgetSpent=periodBudgets.reduce((total,item)=>total+item.spent_minor,0);
+  const budgetRemaining=budgetLimit-budgetSpent;
+  const cashflow=summary.incomeMinor-summary.expenseMinor;
+  const cashflowScale=Math.max(summary.incomeMinor,summary.expenseMinor,1);
+  const savingsRate=summary.incomeMinor?Math.round(cashflow/summary.incomeMinor*100):0;
+  return <SafeAreaView style={styles.safe}><ScrollView contentContainerStyle={styles.scroll}>
+    <View style={styles.header}><View><Text style={styles.eyebrow}>YOUR FINANCES</Text><Text style={styles.pageTitle}>Overview</Text></View><Pressable style={styles.profile}onPress={()=>router.push("/(tabs)/more")}accessibilityRole="button"accessibilityLabel="Open profile and settings"><Text style={styles.profileText}>F</Text></Pressable></View>
+    {error&&<Text style={styles.error}>{error}</Text>}
+    <View style={styles.hero}><View style={styles.heroHead}><View><Text style={styles.heroLabel}>AVAILABLE BALANCE</Text><Text style={styles.balance}>{money(availableBalanceMinor,summary.currency)}</Text><Text style={styles.heroCaption}>Across {accounts.filter(account=>account.account_type==="bank"||account.account_type==="cash").length} tracked bank and cash accounts</Text></View><View style={styles.heroSymbol}><Ionicons name="wallet-outline"size={22}color={colors.accent}/></View></View><View style={styles.heroMetrics}><View><Text style={styles.heroMetricLabel}>Net worth</Text><Text style={styles.heroMetricValue}>{money(summary.netWorthMinor,summary.currency)}</Text></View><View><Text style={styles.heroMetricLabel}>Assets</Text><Text style={styles.heroMetricValue}>{money(summary.assetsMinor,summary.currency)}</Text></View><View><Text style={styles.heroMetricLabel}>Liabilities</Text><Text style={styles.heroMetricValue}>{money(summary.liabilitiesMinor,summary.currency)}</Text></View></View></View>
+    <View style={styles.summaryGrid}><View style={styles.summaryCard}><View style={styles.summaryHeading}><View style={styles.summaryIncomeIcon}><Ionicons name="arrow-down"size={15}color={colors.positive}/></View><Text style={styles.summaryLabel}>Income</Text></View><Text style={styles.summaryValue}>{money(summary.incomeMinor,summary.currency)}</Text><Text style={styles.summaryCaption}>This month</Text></View><View style={styles.summaryCard}><View style={styles.summaryHeading}><View style={styles.summaryExpenseIcon}><Ionicons name="arrow-up"size={15}color={colors.negative}/></View><Text style={styles.summaryLabel}>Expenses</Text></View><Text style={styles.summaryValue}>{money(summary.expenseMinor,summary.currency)}</Text><Text style={styles.summaryCaption}>This month</Text></View></View>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>PLAN VS ACTUAL</Text><Text style={styles.sectionTitle}>Budget health</Text></View><Pressable onPress={()=>router.push("/(tabs)/budgets")}><Text style={styles.sectionLink}>See budgets</Text></Pressable></View><View style={styles.budgetCard}>{budgetLimit>0?<><View style={styles.budgetSummary}><View><Text style={styles.summaryLabel}>Remaining</Text><Text style={[styles.budgetRemaining,budgetRemaining<0&&styles.negative]}>{money(budgetRemaining,summary.currency)}</Text></View><Text style={styles.budgetSpent}>of {money(budgetLimit,summary.currency)}</Text></View><View style={styles.track}><View style={[styles.fill,budgetSpent>budgetLimit&&styles.fillOver,{width:`${Math.min(100,Math.max(0,budgetSpent/budgetLimit*100))}%`}]}/></View><Text style={styles.budgetFoot}>{money(budgetSpent,summary.currency)} spent · {Math.round(budgetSpent/budgetLimit*100)}% utilized</Text></>:<View><Text style={styles.sectionTitle}>No active budget yet</Text><Text style={styles.description}>Create a plan to track spending against your limit.</Text><Pressable onPress={()=>router.push("/(tabs)/budgets")}><Text style={styles.sectionLink}>Set up a budget</Text></Pressable></View>}</View>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>SELECTED PERIOD</Text><Text style={styles.sectionTitle}>Cash flow</Text></View></View><View style={styles.cashflowCard}><View style={styles.cashflowTop}><Text style={styles.summaryLabel}>Income less expenses</Text><Text style={[styles.cashflowAmount,cashflow<0&&styles.negative]}>{money(cashflow,summary.currency)}</Text></View>{[{label:"Income",amount:summary.incomeMinor,barStyle:styles.cashflowIncome},{label:"Expenses",amount:summary.expenseMinor,barStyle:styles.cashflowExpense}].map(item=><View style={styles.cashflowRow}key={item.label}><Text style={styles.cashflowLabel}>{item.label}</Text><View style={styles.track}><View style={[styles.fill,item.barStyle,{width:`${item.amount/cashflowScale*100}%`}]}/></View><Text style={styles.cashflowValue}>{money(item.amount,summary.currency)}</Text></View>)}<View style={styles.savingsRow}><Text style={styles.summaryLabel}>Savings rate</Text><Text style={styles.savingsValue}>{summary.incomeMinor?`${savingsRate}%`:"—"}</Text></View></View>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>LAST SIX MONTHS</Text><Text style={styles.sectionTitle}>Cash-flow comparison</Text></View></View><View style={styles.chartPanel}><CashFlowChart items={trends}currency={trendCurrency}format={money}colors={colors}/></View>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>LEDGER HISTORY</Text><Text style={styles.sectionTitle}>Net-worth movement</Text></View></View><View style={styles.chartPanel}><NetWorthChart items={trends}currency={trendCurrency}format={money}colors={colors}/></View>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>YOUR ACCOUNTS</Text><Text style={styles.sectionTitle}>Balances</Text></View><Pressable onPress={()=>router.push("/(tabs)/accounts")}><Text style={styles.sectionLink}>View all</Text></Pressable></View><ScrollView horizontal showsHorizontalScrollIndicator={false}contentContainerStyle={styles.accountScroll}>{accounts.slice(0,6).map(account=><Pressable style={styles.accountTile}key={account.id}onPress={()=>router.push("/(tabs)/accounts")}><View style={styles.accountIcon}><Ionicons name={account.account_type==="credit_card"?"card-outline":"wallet-outline"}size={18}color={colors.accent}/></View><Text style={styles.accountLabel}numberOfLines={1}>{account.name}</Text><Text style={styles.accountValue}>{money(account.balanceMinor,account.currency)}</Text><Text style={styles.accountType}>{account.account_type.replace("_"," ")}</Text></Pressable>)}{accounts.length===0&&<Text style={styles.empty}>Link an account to see balances.</Text>}</ScrollView>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>WHERE IT GOES</Text><Text style={styles.sectionTitle}>Spending by category</Text></View></View><View style={styles.categoryCard}><View style={styles.categoryTotal}><Text style={styles.summaryLabel}>Categorized spending</Text><Text style={styles.categoryTotalValue}>{money(categoryTotal,summary.currency)}</Text></View><DonutChart items={orderedCategories.map((item,index)=>({label:item.category_name,value:item.amount_minor,color:["#147b65","#6479cf","#c75c68","#d39237","#8665c6","#428bb5","#c05b98"][index%7]!}))}total={categoryTotal}format={value=>money(value,summary.currency)}colors={colors}/></View>
+    {insight&&<View style={styles.insightCard}><View style={styles.insightIcon}><Ionicons name="sparkles-outline"size={17}color={colors.blue}/></View><View style={styles.insightCopy}><Text style={styles.insightLabel}>PERSONAL FINANCIAL INSIGHT</Text><Text style={styles.insightTitle}>{insight.title}</Text><Text style={styles.insightDescription}>{insight.description}</Text></View></View>}
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>NEXT 30 DAYS</Text><Text style={styles.sectionTitle}>Upcoming payments</Text></View></View><View style={styles.reminderCard}><Text style={styles.reminderNote}>Credit-card amounts are ledger-balance estimates, not issuer statement or minimum due amounts.</Text>{reminders.slice(0,5).map(item=><View style={styles.reminderRow}key={`${item.type}-${item.id}`}><View style={styles.paymentDate}><Text style={styles.paymentDay}>{new Date(`${item.dueDate}T00:00:00`).getDate()}</Text><Text style={styles.paymentMonth}>{new Date(`${item.dueDate}T00:00:00`).toLocaleDateString("en-IN",{month:"short"})}</Text></View><View style={styles.activityText}><Text style={styles.activityName}>{item.title}</Text><Text style={styles.activityType}>{item.accountName} · Due {new Date(`${item.dueDate}T00:00:00`).toLocaleDateString("en-IN")}</Text></View><Text style={styles.activityAmount}>{money(item.amountMinor,item.currency)}</Text></View>)}{reminders.length===0&&<Text style={styles.empty}>No scheduled payments in the next 30 days.</Text>}</View>
+    <View style={styles.sectionHeader}><View><Text style={styles.eyebrow}>LATEST ACTIVITY</Text><Text style={styles.sectionTitle}>Recent transactions</Text></View><Pressable onPress={()=>router.push("/(tabs)/transactions")}><Text style={styles.sectionLink}>View all</Text></Pressable></View><View style={styles.activityCard}>{transactions.slice(0,6).map(item=><View style={styles.activityRow}key={item.id}><View style={[styles.merchantIcon,item.transaction_type==="income"?styles.activityIncomeIcon:styles.activityExpenseIcon]}><Text style={styles.merchantText}>{merchantMark(item.description||item.transaction_type)}</Text></View><View style={styles.activityText}><Text style={styles.activityName}numberOfLines={1}>{item.description||item.transaction_type}</Text><Text style={styles.activityType}>{item.transaction_type}</Text></View><Text style={[styles.activityAmount,item.transaction_type==="income"&&styles.positive]}>{item.transaction_type==="expense"?"−":"+"}{money(item.amount_minor,item.currency)}</Text></View>)}{transactions.length===0&&<Text style={styles.empty}>No recent transactions yet.</Text>}</View>
+  </ScrollView></SafeAreaView>;
 }
-const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: "#f4f7f4", padding: 18 },
-  eyebrow: { color: "#718078", letterSpacing: 1, fontWeight: "800", fontSize: 11 },
-  title: { fontSize: 30, fontWeight: "800", color: "#17332a", marginBottom: 18 },
-  row: { flexDirection: "row", gap: 12 },
-  card: { flex: 1, backgroundColor: "white", borderRadius: 16, padding: 18, borderWidth: 1, borderColor: "#e5ebe7", marginBottom: 12 },
-  primary: { backgroundColor: "#1f8059", borderColor: "#1f8059" },
-  label: { color: "#718078", marginBottom: 8 },
-  labelLight: { color: "#dcebe3", marginBottom: 8 },
-  value: { color: "#17332a", fontSize: 20, fontWeight: "800" },
-  valueLight: { color: "white", fontSize: 28, fontWeight: "800" },
-  header: { flexDirection:"row",alignItems:"center",justifyContent:"space-between" },
-  signOut: { color:"#1f8059",fontWeight:"700" },
-  error: { color:"#b33a34",marginBottom:10 },
-  reminderCard: { flex: 0 },
-  sectionTitle: { color:"#17332a",fontSize:16,fontWeight:"800",marginBottom:8 },
-  reminderRow: { flexDirection:"row",justifyContent:"space-between",alignItems:"center",borderTopWidth:1,borderTopColor:"#edf1ee",paddingVertical:10 },
-  reminderText: { flex:1,paddingRight:8 },
-  reminderTitle: { color:"#17332a",fontWeight:"700" },
-  reminderAmount: { color:"#17332a",fontWeight:"800" },
-  insightAlert: { color:"#5d6d66",marginTop:6 },
+const baseStyles=StyleSheet.create({
+  safe:{flex:1,backgroundColor:"#090c14"},scroll:{padding:20,paddingBottom:38},header:{flexDirection:"row",justifyContent:"space-between",alignItems:"center",marginBottom:18},eyebrow:{color:"#8994aa",fontSize:9,fontWeight:"900",letterSpacing:1.4},pageTitle:{color:"#eef3ff",fontSize:28,fontWeight:"900",letterSpacing:-.8,marginTop:3},profile:{width:42,height:42,borderRadius:21,borderWidth:1,borderColor:"#20293a",backgroundColor:"#111827",alignItems:"center",justifyContent:"center"},profileText:{color:"#eef3ff",fontWeight:"900"},error:{color:"#ff8c93",backgroundColor:"#3a2028",padding:10,borderRadius:10,marginBottom:10},
+  hero:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:24,padding:20,marginBottom:14},heroHead:{flexDirection:"row",justifyContent:"space-between",alignItems:"flex-start"},heroLabel:{color:"#8994aa",fontSize:10,fontWeight:"900",letterSpacing:1.2},balance:{color:"#eef3ff",fontSize:36,fontWeight:"800",letterSpacing:-1.4,marginTop:9},heroCaption:{color:"#8994aa",fontSize:10,marginTop:4},heroSymbol:{width:44,height:44,borderRadius:16,backgroundColor:"#18352f",alignItems:"center",justifyContent:"center"},heroMetrics:{flexDirection:"row",justifyContent:"space-between",gap:10,borderTopWidth:1,borderTopColor:"#20293a",marginTop:22,paddingTop:14},heroMetricLabel:{color:"#8994aa",fontSize:9},heroMetricValue:{color:"#eef3ff",fontSize:11,fontWeight:"800",marginTop:5},
+  summaryGrid:{flexDirection:"row",gap:10,marginBottom:23},summaryCard:{flex:1,minHeight:112,backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,padding:14,justifyContent:"center"},summaryHeading:{flexDirection:"row",alignItems:"center",gap:8},summaryIncomeIcon:{width:28,height:28,borderRadius:10,backgroundColor:"#18352f",alignItems:"center",justifyContent:"center"},summaryExpenseIcon:{width:28,height:28,borderRadius:10,backgroundColor:"#3a2028",alignItems:"center",justifyContent:"center"},summaryLabel:{color:"#8994aa",fontSize:10},summaryValue:{color:"#eef3ff",fontSize:16,fontWeight:"900",marginTop:9},summaryCaption:{color:"#8994aa",fontSize:9,marginTop:3},
+  sectionHeader:{flexDirection:"row",justifyContent:"space-between",alignItems:"flex-end",marginBottom:10,marginTop:8},sectionTitle:{color:"#eef3ff",fontSize:16,fontWeight:"800",marginTop:3},sectionLink:{color:"#55c5a1",fontSize:11,fontWeight:"800",padding:5},description:{color:"#aeb8cf",fontSize:11,lineHeight:17,marginTop:5},
+  budgetCard:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,padding:16,marginBottom:22},budgetSummary:{flexDirection:"row",justifyContent:"space-between",alignItems:"flex-end"},budgetRemaining:{color:"#9ce8c0",fontSize:19,fontWeight:"900",marginTop:5},budgetSpent:{color:"#8994aa",fontSize:10},track:{height:8,borderRadius:8,backgroundColor:"#20293a",overflow:"hidden"},fill:{height:"100%",borderRadius:8,backgroundColor:"#55c5a1"},fillOver:{backgroundColor:"#ff737d"},budgetFoot:{color:"#8994aa",fontSize:10,marginTop:8},
+  cashflowCard:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,padding:16,gap:14,marginBottom:22},chartPanel:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,padding:12,marginBottom:16},cashflowTop:{flexDirection:"row",justifyContent:"space-between",alignItems:"center"},cashflowAmount:{color:"#9ce8c0",fontSize:17,fontWeight:"900"},cashflowRow:{flexDirection:"row",alignItems:"center",gap:8},cashflowLabel:{width:48,color:"#8994aa",fontSize:10},cashflowIncome:{backgroundColor:"#55c5a1"},cashflowExpense:{backgroundColor:"#ff737d"},cashflowValue:{width:83,color:"#eef3ff",fontSize:9,textAlign:"right"},savingsRow:{flexDirection:"row",justifyContent:"space-between",borderTopWidth:1,borderTopColor:"#20293a",paddingTop:11},savingsValue:{color:"#eef3ff",fontSize:11,fontWeight:"800"},positive:{color:"#9ce8c0"},negative:{color:"#ff8c93"},
+  accountScroll:{gap:10,paddingRight:20,paddingBottom:4,marginBottom:18},accountTile:{width:168,minHeight:130,backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,padding:13,justifyContent:"space-between"},accountIcon:{width:32,height:32,borderRadius:11,backgroundColor:"#18352f",alignItems:"center",justifyContent:"center"},accountLabel:{color:"#cbd3e5",fontSize:10,fontWeight:"700",marginTop:7},accountValue:{color:"#eef3ff",fontSize:14,fontWeight:"900",marginTop:5},accountType:{color:"#8994aa",fontSize:9,textTransform:"capitalize",marginTop:3},
+  categoryCard:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,padding:15,marginBottom:22,gap:11},categoryTotal:{flexDirection:"row",justifyContent:"space-between",alignItems:"center",borderBottomWidth:1,borderBottomColor:"#20293a",paddingBottom:11},categoryTotalValue:{color:"#eef3ff",fontSize:16,fontWeight:"900"},categoryRow:{flexDirection:"row",alignItems:"center",gap:9},categoryDot:{width:9,height:9,borderRadius:5},categoryInfo:{flex:1,gap:6},categoryLine:{flexDirection:"row",justifyContent:"space-between",alignItems:"center"},categoryName:{color:"#cbd3e5",fontSize:11},categoryAmount:{color:"#eef3ff",fontSize:10,fontWeight:"800"},
+  insightCard:{flexDirection:"row",gap:12,backgroundColor:"#eff2ff",borderWidth:1,borderColor:"#dce2ff",borderRadius:18,padding:15,marginBottom:22},insightIcon:{width:34,height:34,borderRadius:12,backgroundColor:"#ffffff",alignItems:"center",justifyContent:"center"},insightCopy:{flex:1},insightLabel:{color:"#5569b9",fontSize:9,fontWeight:"900",letterSpacing:.8,marginBottom:6},insightTitle:{color:"#152238",fontSize:14,fontWeight:"800",marginBottom:5},insightDescription:{color:"#4d5c70",fontSize:11,lineHeight:17},
+  reminderCard:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,paddingHorizontal:14,paddingVertical:5,marginBottom:22},reminderNote:{color:"#8994aa",fontSize:9,lineHeight:14,paddingVertical:10},reminderRow:{minHeight:62,flexDirection:"row",alignItems:"center",gap:10,borderTopWidth:1,borderTopColor:"#20293a"},paymentDate:{width:42,height:46,borderRadius:12,backgroundColor:"#20293a",alignItems:"center",justifyContent:"center"},paymentDay:{color:"#eef3ff",fontSize:16,fontWeight:"900"},paymentMonth:{color:"#8994aa",fontSize:8,textTransform:"uppercase"},activityCard:{backgroundColor:"#111827",borderWidth:1,borderColor:"#1d2638",borderRadius:18,paddingHorizontal:12},activityRow:{minHeight:62,flexDirection:"row",alignItems:"center",gap:10,borderBottomWidth:1,borderBottomColor:"#20293a"},merchantIcon:{width:36,height:36,borderRadius:18,backgroundColor:"#222c49",alignItems:"center",justifyContent:"center"},activityIncomeIcon:{backgroundColor:"#18352f"},activityExpenseIcon:{backgroundColor:"#222c49"},merchantText:{color:"#a6b5ff",fontSize:10,fontWeight:"900"},activityText:{flex:1},activityName:{color:"#eef3ff",fontSize:11,fontWeight:"800"},activityType:{color:"#8994aa",fontSize:9,textTransform:"capitalize",marginTop:4},activityAmount:{color:"#eef3ff",fontSize:10,fontWeight:"900"},empty:{color:"#8994aa",paddingVertical:18}
 });
